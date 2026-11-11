@@ -38,7 +38,8 @@ class PageBarColorTest {
     private val AUTH_CONSENT_LIGHT = 0xFFF8F8F8.toInt()
     private val AUTH_CONSENT_DARK = 0xFF161616.toInt()
     private val AUTH_LOGIN_LIGHT = 0xFFF5F6F8.toInt()
-    private val AUTH_LOGIN_LIGHT_NARROW = 0xFFFFFFFF.toInt()
+    // 2026-11-11：chat.z.ai 1.2.2 起手机端不再单独 bg-white，窄档与宽档同色。
+    private val AUTH_LOGIN_LIGHT_NARROW = 0xFFF5F6F8.toInt()
     private val AUTH_LOGIN_DARK = 0xFF141618.toInt()
 
     @Test

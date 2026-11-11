@@ -1,7 +1,9 @@
 package com.zcode.remote.core
 
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
@@ -18,12 +20,33 @@ import javax.crypto.spec.SecretKeySpec
  * 输出 base64url 无填充）。role 固定为 `terminal`。
  */
 /**
- * `auth_init` 帧（latest 页面 2026-11-11 审计，见 docs/android/3.17.2-relay-audit.md）。
+ * relay 鉴权模式，**由页面实际拨的端点决定**（照页面镜像，不猜版本）：
  *
- * 页面 latest **弃用了 URL token**，回到 challenge-response：
- *   * ws 端点 `wss://<host>/ws`，查询串只有 `mid`；
- *   * auth_init 恒为 `role:"terminal"` + `client_ts` **毫秒**（页面 `client_ts:Date.now()`），
- *     随后走 `auth_challenge` / HMAC proof——与下方 `relayProof` 同一把算法。
+ *   * [TOKEN]：`/api/v1/remote/ws2?token=…&mid=…`。3.17.x/3.18.0 线上协议——
+ *     URL 带一次性 token（原生用 JWT 现铸），`auth_init` 无 role、client_ts 秒，
+ *     心跳无 device_sid、秒，`data` 外层秒。
+ *   * [CHALLENGE]：`/ws?mid=…`。latest canary 协议——URL 无 token，鉴权走
+ *     auth_challenge/HMAC proof，`auth_init` 带 role、client_ts 毫秒，心跳带
+ *     device_sid、毫秒，`data` 外层毫秒。
+ *
+ * 2026-11-11 真机旁证：设备实际加载 3.18.0（ws2 + token + 秒），而 `latest` 资源
+ * 已是 challenge 版——两种端点同时存在，所以按 `wsUrl` 的路径选模式。
+ */
+internal enum class RelayAuthMode { TOKEN, CHALLENGE }
+
+private val JSON_MEDIA_TYPE: okhttp3.MediaType =
+    "application/json; charset=utf-8".toMediaType()
+
+internal val RelayCreds.authMode: RelayAuthMode
+    get() {
+        val path = wsUrl.substringBefore('?').trimEnd('/')
+        // /ws 与 /ws/remote/<id> 都属于 challenge 家族；ws2 不匹配（"/ws2" 不含 "/ws/"）。
+        val wsFamily = path.endsWith("/ws") || path.contains("/ws/")
+        return if (wsFamily) RelayAuthMode.CHALLENGE else RelayAuthMode.TOKEN
+    }
+
+/**
+ * `auth_init` 帧（双模式，形状见 [RelayAuthMode]）。
  *
  * 抽成顶层纯函数是为了能在 JVM 单测里把形状钉住——真机上一次握手要重新扫码，
  * 而这里错一个字段就是"配对永远不 matched"。
@@ -35,7 +58,7 @@ internal fun authInitFrame(
     appVersion: String? = null,
 ): JSONObject = JSONObject().apply {
     put("type", "auth_init")
-    put("role", "terminal")
+    if (creds.authMode == RelayAuthMode.CHALLENGE) put("role", "terminal")
     put("device_sid", creds.deviceSid)
     put(
         "meta",
@@ -44,37 +67,58 @@ internal fun authInitFrame(
             .put("version", appVersion?.takeIf { it.isNotBlank() } ?: "web")
             .put("name", "mobile-browser"),
     )
-    put("client_ts", nowMs)
+    put(
+        "client_ts",
+        if (creds.authMode == RelayAuthMode.CHALLENGE) nowMs else nowMs / 1000,
+    )
 }
 
 /**
- * `pair_status_query` 心跳帧：latest 页面形状是
- * `{type, device_sid, client_ts(毫秒)}`（页面 `sendPairStatusQuery()`，2026-11-11 快照）。
- * device_sid 又回到了心跳里（3.17.2 曾移除，latest 加回）。
+ * `pair_status_query` 心跳帧（双模式）：
+ *   * TOKEN（3.18.0 线上）：`{type, client_ts(秒)}`，页面 `sendPairStatusQuery()` 同款；
+ *   * CHALLENGE（latest canary）：`{type, device_sid, client_ts(毫秒)}`。
  */
-internal fun pairStatusQueryFrame(deviceSid: String?, nowMs: Long): JSONObject = JSONObject().apply {
+internal fun pairStatusQueryFrame(
+    mode: RelayAuthMode,
+    deviceSid: String?,
+    nowMs: Long,
+): JSONObject = JSONObject().apply {
     put("type", "pair_status_query")
-    deviceSid?.takeIf { it.isNotBlank() }?.let { put("device_sid", it) }
-    put("client_ts", nowMs)
+    if (mode == RelayAuthMode.CHALLENGE) {
+        deviceSid?.takeIf { it.isNotBlank() }?.let { put("device_sid", it) }
+        put("client_ts", nowMs)
+    } else {
+        put("client_ts", nowMs / 1000)
+    }
 }
 
-/** 业务帧外层：`{type:"data", payload, client_ts:毫秒}`（页面 `prepare(e,t=Date.now())` 同口径）。 */
-internal fun dataEnvelope(payload: JSONObject, nowMs: Long): JSONObject = JSONObject()
+/** 业务帧外层（双模式）：TOKEN → 秒（3.18.0 `prepare(e,t=Math.floor(Date.now()/1e3))`）；CHALLENGE → 毫秒。 */
+internal fun dataEnvelope(
+    payload: JSONObject,
+    nowMs: Long,
+    mode: RelayAuthMode,
+): JSONObject = JSONObject()
     .put("type", "data")
     .put("payload", payload)
-    .put("client_ts", nowMs)
+    .put("client_ts", if (mode == RelayAuthMode.CHALLENGE) nowMs else nowMs / 1000)
 
 /**
- * 原生承载的拨号 URL：**只用** host/path，mid 重新拼。
+ * 原生承载的拨号 URL：**只用** host/path，凭证一律重新拼。
  *
- * latest 页面（2026-11-11）：relay 端点是 `wss://<host>/ws`，**URL 上没有 token**——
- * 鉴权完全走 auth_init → auth_challenge → auth_response(HMAC proof)。页面移交的
- * wsUrl 就是它自己拨的那条（`wss://<host>/ws?mid=…`），丢掉查询串重拼 mid。
+ *   * TOKEN 模式（ws2）：丢掉页面那枚一次性 token，换成原生现铸的；
+ *   * CHALLENGE 模式（/ws）：URL 上没有 token，只重拼 mid。
  */
-internal fun carrierWsUrl(base: String, deviceMid: String?): String {
+internal fun carrierWsUrl(base: String, relayToken: String?, deviceMid: String?): String {
     val out = StringBuilder(base.substringBefore('?'))
+    val params = ArrayList<String>(2)
+    if (!relayToken.isNullOrBlank()) {
+        params.add("token=" + java.net.URLEncoder.encode(relayToken, "UTF-8"))
+    }
     if (!deviceMid.isNullOrBlank()) {
-        out.append("?mid=").append(java.net.URLEncoder.encode(deviceMid, "UTF-8"))
+        params.add("mid=" + java.net.URLEncoder.encode(deviceMid, "UTF-8"))
+    }
+    if (params.isNotEmpty()) {
+        out.append('?').append(params.joinToString("&"))
     }
     return out.toString()
 }
@@ -90,9 +134,15 @@ internal fun relayProof(passHash: String, nonce: String, role: String, deviceSid
 data class RelayCreds(
     val wsUrl: String,
     val deviceSid: String,
-    /** HMAC proof 的 passHash（页面 URL `hash` 参数）。latest 协议下**必有**：没有它无法鉴权。 */
+    /** HMAC proof 的 passHash（页面 URL `hash` 参数）。CHALLENGE 模式必有；TOKEN 模式可空。 */
     val passHash: String,
     val deviceMid: String?,
+    /**
+     * 页面移交的 ZCode JWT（仅内存）。TOKEN 模式（ws2）下原生用它现铸一次性 token：
+     * `POST /api/v1/remote/token {"role":"terminal"}`。CHALLENGE 模式不用。
+     * 与 passHash 一样是凭证，**绝不进日志**。
+     */
+    val jwt: String? = null,
 )
 
 /**
@@ -552,17 +602,77 @@ object NativeRelayClient {
         if (!mayAuthenticate(token)) return
         val c = creds ?: return
         phase = Phase.CONNECTING
-        // latest 协议（2026-11-11）：URL 上没有 token，鉴权在 auth_challenge/proof——
-        // 连接即拨，不再需要"先铸 token 再建 socket"的预检步骤。
-        openSocket(token, c)
+        if (c.authMode == RelayAuthMode.CHALLENGE) {
+            // canary /ws：URL 无 token，鉴权在 auth_challenge/proof——连接即拨。
+            openSocket(token, c, null)
+            return
+        }
+        // ws2 token 模式（3.17.x/3.18.0 线上）：token 一次性，每次连接/重连都现铸。
+        // 铸取不占主线程（start() 由 mainHandler 调进来），放到单线程 executor。
+        mintExecutor.execute {
+            val minted = try {
+                mintRelayToken(c)
+            } catch (e: Exception) {
+                null
+            }
+            synchronized(lifecycleLock) {
+                if (!lifetime.isCurrent(token) || phase == Phase.CLOSED) return@execute
+                if (minted == null) {
+                    Diagnostics.log("warn", "承载: relay token 铸造失败，10s 后重试")
+                    scheduleReconnect(token)
+                    return@execute
+                }
+                if (!mayAuthenticate(token)) return@execute
+                openSocket(token, c, minted)
+            }
+        }
     }
 
-    /** Build the ws URL from the host/path only, with mid re-appended. */
-    private fun openSocket(token: Long, c: RelayCreds) {
-        val url = carrierWsUrl(c.wsUrl, c.deviceMid)
+    /** Build the ws URL from the host/path only, with token/mid re-appended. */
+    private fun openSocket(token: Long, c: RelayCreds, relayToken: String?) {
+        val url = carrierWsUrl(c.wsUrl, relayToken, c.deviceMid)
         val request = Request.Builder().url(url).build()
         socket = client.newWebSocket(request, createListener(token, carrierPaired, carrierKicked))
     }
+
+    /**
+     * Mint a one-shot relay token with the page's JWT（仅 TOKEN 模式）。
+     *
+     * 服务端 `POST /api/v1/remote/token`，body `{"role":"terminal"}`，返回
+     * `{code:0,data:{token}}`（3.17.2/3.18.0 页面同款调用）。
+     * 失败只记状态码，绝不记 JWT/token 内容。
+     */
+    private fun mintRelayToken(c: RelayCreds): String? {
+        val jwt = c.jwt?.takeIf { it.isNotBlank() } ?: return null
+        val origin = try {
+            val uri = java.net.URI(c.wsUrl)
+            val scheme = if (uri.scheme == "wss") "https" else "http"
+            "$scheme://${uri.host}${if (uri.port > 0) ":${uri.port}" else ""}"
+        } catch (e: Exception) {
+            Diagnostics.log("warn", "承载: 无法从 wsUrl 推导 origin")
+            return null
+        }
+        val body = "{\"role\":\"terminal\"}".toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder()
+            .url("$origin/api/v1/remote/token")
+            .header("Authorization", "Bearer $jwt")
+            .post(body)
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                Diagnostics.log("warn", "承载: token 接口 HTTP ${response.code}")
+                return null
+            }
+            val text = response.body?.string() ?: return null
+            val data = JSONObject(text).optJSONObject("data") ?: return null
+            return data.optString("token").takeIf { it.isNotBlank() }
+        }
+    }
+
+    private val mintExecutor: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "zcode-carrier-token").apply { isDaemon = true }
+        }
 
     /** Authentication sends must not proceed after an early foreground signal. */
     private fun mayAuthenticate(token: Long): Boolean {
@@ -1148,7 +1258,12 @@ object NativeRelayClient {
                     authInitFrame(c, System.currentTimeMillis(), DesktopVersion.current()).toString(),
                 )
                 scheduleHandshakeTimeout(token, webSocket)
-                Diagnostics.log("warn", "承载: 已连接，auth_init 已发（HMAC challenge，等待配对）")
+                Diagnostics.log(
+                    "warn",
+                    "承载: 已连接，auth_init 已发（" +
+                        (if (c.authMode == RelayAuthMode.CHALLENGE) "challenge/HMAC" else "token/ws2") +
+                        "，等待配对）",
+                )
             }
         }
 
@@ -1164,10 +1279,10 @@ object NativeRelayClient {
                     synchronized(lifecycleLock) {
                         if (!isCurrent(token, webSocket) || !mayAuthenticate(token)) return
                         val c = creds ?: return
-                        // latest 协议没有"token 免挑战"的分支：没有 passHash 就没法算 proof，
-                        // 只能忽略（凭证移交侧已要求 hash 必有，这里是最后防线）。
-                        if (c.passHash.isEmpty()) {
-                            Diagnostics.log("warn", "承载: 收到 auth_challenge 但无 passHash，忽略")
+                        // TOKEN 模式（ws2）不需要 proof，服务端也不该发挑战；收到只能忽略。
+                        // CHALLENGE 模式没有 passHash 就算不出 proof，同样只能忽略。
+                        if (c.authMode == RelayAuthMode.TOKEN || c.passHash.isEmpty()) {
+                            Diagnostics.log("warn", "承载: 当前模式无 passHash 可算 proof，忽略 auth_challenge")
                             return
                         }
                         val nonce = frame.optString("nonce")
@@ -1294,7 +1409,8 @@ object NativeRelayClient {
     private fun sendBusinessPayload(payload: JSONObject, token: Long, webSocket: WebSocket) {
         synchronized(lifecycleLock) {
             if (!isCurrent(token, webSocket) || phase != Phase.PAIRED) return
-            val envelope = dataEnvelope(payload, System.currentTimeMillis())
+            val c = creds ?: return
+            val envelope = dataEnvelope(payload, System.currentTimeMillis(), c.authMode)
             try {
                 webSocket.send(envelope.toString())
             } catch (e: Exception) {
@@ -1307,10 +1423,10 @@ object NativeRelayClient {
         synchronized(lifecycleLock) {
             if (!lifetime.isCurrent(token)) return
             val s = socket ?: return
-            creds ?: return
+            val c = creds ?: return
             if (phase != Phase.PAIRED && phase != Phase.AUTHENTICATING) return
             heartbeatCount += 1
-            val q = pairStatusQueryFrame(creds?.deviceSid, System.currentTimeMillis())
+            val q = pairStatusQueryFrame(c.authMode, c.deviceSid, System.currentTimeMillis())
             try {
                 s.send(q.toString())
             } catch (e: Exception) {

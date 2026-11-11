@@ -381,11 +381,17 @@
         var sid = query.get('sid') || '';
         var hash = query.get('hash') || '';
         var mid = query.get('mid') || '';
-        // latest 协议（2026-11-11 审计）：URL token 已废除——relay 端点是
-        // `wss://<host>/ws?mid=…`，鉴权走 auth_challenge/HMAC proof，proof 的钥匙
-        // 就是 URL 上的 `hash`。页面自己也是这么连的，壳只移交同源凭证，不碰它的连接。
-        // （2026-11-05 那轮"JWT 现铸 token"的移交已随 token 机制一起作废。）
-        if (!sid || !hash) {
+        // 两种端点并存（2026-11-11）：
+        //   * ws2（3.17.x/3.18.0 线上）：URL 带一次性 token，原生需要 **JWT** 现铸新 token；
+        //   * /ws（latest canary）：URL 无 token，鉴权走 challenge/HMAC proof，钥匙是 **hash**。
+        // 模式由原生按移交的端点路径选择，这里把两种钥匙都交过去（各取所需）。
+        var jwt = '';
+        try {
+            jwt = G.localStorage ? (G.localStorage.getItem('zcodejwttoken') || '') : '';
+        } catch (e) {
+            jwt = '';
+        }
+        if (!sid || (!hash && !jwt)) {
             return;
         }
         relayCredsPosted = true;
@@ -393,9 +399,11 @@
             url: stripCredentialQuery(lastRelayUrl),
             deviceSid: sid,
             passHash: hash,
-            deviceMid: mid
+            deviceMid: mid,
+            // 凭证级内容：只走内存，任何日志路径都不带它。
+            jwt: jwt
         });
-        diag('info', '承载: 凭证已移交原生（仅内存，不落日志；原生走 challenge/proof）');
+        diag('info', '承载: 凭证已移交原生（仅内存，不落日志；模式随端点）');
     }
 
     /** 去掉 WS URL 上的凭证类查询参数；原生只拿 host/path 作为拨号基址。 */

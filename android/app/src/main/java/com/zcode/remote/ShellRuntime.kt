@@ -654,6 +654,8 @@ object ShellRuntime {
         val foreground = !userIsAway()
         val epoch = handoff.transition(!foreground) ?: return
         handoffChangedAt = SystemClock.elapsedRealtime()
+        // 每个新跃迁重新给"承载关闭后补重载"一次机会（见自我接管 KICKED 分支）。
+        carrierGoneReloadScheduled = false
         // "已离开"在这里同步给 store，与接管闸门同源：started 计数、提前返回状态和屏幕交互性。
         // 屏幕广播立即驱动切换，5s 看门狗继续兜底。
         syncAwayStateToStore()
@@ -1299,6 +1301,30 @@ object ShellRuntime {
      * 原生一定知道"这次后台承载跑过"，所以由它兜住这一格。
      */
     private var carrierRanThisStint = false
+
+    /**
+     * 承载被服务端踢出后**让路**：本次配对里不再起承载。
+     *
+     * 2026-11-11 真机（页面 3.18.0）：页面侧每次重连都会现铸新 token，承载配对后
+     * 约 5s 就被页面夺回；若按退避重连，只会再把页面踢掉——两边乒乓、用户看到
+     * "连接中断"闪屏。被踢一次就认定"这一端有人能自己连"，让路到下次重新配对
+     * （[onLeftRemotePage] / 原生核心开关）为止。
+     */
+    @Volatile
+    private var carrierYieldedToPage = false
+
+    /**
+     * "承载关闭后补一次重载"的一次性闸（每个跃迁只补一次）。
+     *
+     * 2026-11-11 真机：回前台交还的重载与承载 socket 的实际关闭有竞态——新文档的
+     * socket 在承载配对还没释放时就连上，被服务端按单控制端踢掉；页面收到 KICKED
+     * 进入终态（3.18.0 的 relay 客户端对 KICKED 不再自连），而这次 KICK 被注入层
+     * 归因为"自我接管"，不会自己重载。补一枪，但要等配对释放（[CARRIER_CLOSE_SETTLE_MS]）。
+     */
+    private var carrierGoneReloadScheduled = false
+
+    /** 承载关闭后等配对释放再补重载的时延（真机观测：EOF 到 bridges disposed ~5s）。 */
+    private val CARRIER_CLOSE_SETTLE_MS = 6_000L
 
     /**
      * KICKED 归因的宽限：承载**停了之后**这么久内的 KICK 仍算我们造成的。
@@ -1959,8 +1985,8 @@ object ShellRuntime {
         pageReloader = reloader
     }
 
-    private fun requestPageReload(reason: String, epoch: Long) {
-        if (!handoff.isCurrent(epoch, false) || pageReloadEpoch == epoch) return
+    private fun requestPageReload(reason: String, epoch: Long, force: Boolean = false) {
+        if (!handoff.isCurrent(epoch, false) || (!force && pageReloadEpoch == epoch)) return
         if (pageReloader == null) return
         if (versionGateBlocked) {
             // 闸门③：页面正卡在「桌面版本已更新」modal 上，重载只会重现同一个对话框。
@@ -1981,7 +2007,7 @@ object ShellRuntime {
                 Diagnostics.log("warn", "快速交接：承载刚被外部踢出，取消重载（避免反顶接管方）")
                 return@post
             }
-            if (pageReloadEpoch == epoch) return@post
+            if (!force && pageReloadEpoch == epoch) return@post
             val reloader = pageReloader ?: return@post
             pageReloadEpoch = epoch
             Diagnostics.info("快速交接：开始网页重载（切换后 ${SystemClock.elapsedRealtime() - handoffChangedAt}ms）· $reason")
@@ -1995,6 +2021,10 @@ object ShellRuntime {
 
     private fun maybeStartHandoffCarrier(epoch: Long) {
         if (!prefs.nativeCore) return
+        if (carrierYieldedToPage) {
+            Diagnostics.log("debug", "承载: 已让路（上次被踢出），跳过本次接管")
+            return
+        }
         if (!handoff.isCurrent(epoch, true) || !userIsAway() || !carrierEnabled) return
         // 页面还可见时绝不拨号：同一 token 的第二条连接会被服务端判成互斥，先把页面踢掉，
         // 用户看到的就是"连接中断，正在重连"（2026-11-05 真机反复出现）。
@@ -2051,6 +2081,16 @@ object ShellRuntime {
                     if (handoffCover.carrierKicked(carrierEpoch)) {
                         notifyHandoffCover("原生连接也被踢出，保留网页冲突提示")
                     }
+                    // 2026-11-11 真机（3.18.0）：页面侧每次重连都会现铸新 token，
+                    // 承载配对后 ~5s 就被页面夺回；客户端若按 10s 退避重连，只会
+                    // 再把页面踢掉——两边乒乓、用户看到"连接中断"闪屏。
+                    // 被踢即让路：停掉且不再重连；本次配对后也不再起承载。
+                    carrierYieldedToPage = true
+                    NativeRelayClient.stop("被踢出：让路，不再重连")
+                    Diagnostics.log(
+                        "warn",
+                        "承载: 已让路（被踢出）——页面/外部端持有连接，本次配对不再接管",
+                    )
                 }
             },
         )
@@ -2384,6 +2424,8 @@ object ShellRuntime {
             notifier.clearAll()
             dismissHandoffCover("原生核心开关关闭")
         }
+        // 用户重新开关一次等于"重新试一次"：清掉上一轮的被踢让路状态。
+        carrierYieldedToPage = false
         Diagnostics.log("warn", "原生核心: ${if (enabled) "开启" else "关闭（只保留状态栏/滚动条/刷新等界面注入）"}")
         evaluateJs("window.location.reload();")
     }
@@ -2481,14 +2523,16 @@ object ShellRuntime {
                 }
                 "relaycreds" -> {
                     // 原生承载（原生直连 relay）凭证：注入层移交，仅驻内存。
-                    // 任何日志路径都不得打印这些字段（sid/hash/mid 红线）。
-                    // latest 协议（2026-11-11）：URL token 已废除，鉴权全靠
-                    // auth_challenge/proof，**passHash 必有**——没有它承载无法启动。
+                    // 任何日志路径都不得打印这些字段（sid/hash/mid/jwt 红线）。
+                    // 两种端点并存（2026-11-11）：ws2 走 token（需 JWT），/ws 走
+                    // challenge/proof（需 passHash）。模式由 NativeRelayClient 按端点路径选，
+                    // 这里只要保证"sid + 至少一种钥匙"齐了。
                     val data = root.optJSONObject("data") ?: return
                     val wsUrl = data.optString("url")
                     val deviceSid = data.optString("deviceSid")
                     val passHash = data.optString("passHash")
-                    if (wsUrl.isEmpty() || deviceSid.isEmpty() || passHash.isEmpty()) {
+                    val jwt = data.optString("jwt").ifBlank { null }
+                    if (wsUrl.isEmpty() || deviceSid.isEmpty() || (passHash.isEmpty() && jwt == null)) {
                         Diagnostics.log("warn", "承载: relaycreds 字段不全，忽略")
                         return
                     }
@@ -2501,10 +2545,11 @@ object ShellRuntime {
                         deviceSid = deviceSid,
                         passHash = passHash,
                         deviceMid = data.optString("deviceMid").ifBlank { null },
+                        jwt = jwt,
                     )
                     NativeRelayClient.sessionsSink = { update -> acceptNativeSessions(update) }
                     mainHandler.post { maybeStartHandoffCarrier(handoff.epoch) }
-                    Diagnostics.log("info", "承载: relay 凭证已接收（仅内存，HMAC challenge 模式）")
+                    Diagnostics.log("info", "承载: relay 凭证已接收（仅内存，模式随端点自动选择）")
                 }
                 "pagestate" -> {
                     // Which visual state the page is in, and which theme it
@@ -2564,7 +2609,31 @@ object ShellRuntime {
                                 // 前台：没有"回前台跃迁"可等，直接建一张可撤的罩，
                                 // 并确保重载（审查 P0-1：旧写法 returning=false，罩永挂）。
                                 notifyHandoffCover("自我接管：前台检测到 KICKED，盖上加载中遮罩并重载")
-                                requestPageReload("自我接管 KICKED", failureEpoch)
+                                if (pageReloadEpoch == failureEpoch) {
+                                    // 交还重载已经用掉这个 epoch，而新文档的 socket 又被
+                                    // **正在断开的承载**踢了一次（2026-11-11 真机）。立即再
+                                    // 重载会撞上还没释放的同一枚配对；等它落定后补一次，
+                                    // 每个跃迁只补一次（carrierGoneReloadScheduled）。
+                                    if (!carrierGoneReloadScheduled) {
+                                        carrierGoneReloadScheduled = true
+                                        Diagnostics.log(
+                                            "warn",
+                                            "自我接管：交还重载的新文档又被踢——" +
+                                                "${CARRIER_CLOSE_SETTLE_MS}ms 后补一次重载",
+                                        )
+                                        mainHandler.postDelayed({
+                                            if (handoff.isCurrent(failureEpoch, false) && !userIsAway()) {
+                                                requestPageReload(
+                                                    "自我接管 KICKED（承载关闭后补一次）",
+                                                    failureEpoch,
+                                                    force = true,
+                                                )
+                                            }
+                                        }, CARRIER_CLOSE_SETTLE_MS)
+                                    }
+                                } else {
+                                    requestPageReload("自我接管 KICKED", failureEpoch)
+                                }
                                 mainHandler.postDelayed({
                                     if (handoffCover.expire(failureEpoch)) {
                                         notifyHandoffCover("恢复超时，露出网页原有状态")
@@ -2936,6 +3005,8 @@ object ShellRuntime {
     fun onLeftRemotePage(reason: String) {
         val hadCreds = relayCreds != null
         relayCreds = null
+        // 重新配对/换页之后，"让路"前提消失（那是上一份配对里的判断）。
+        carrierYieldedToPage = false
         val carrierWasRunning = NativeRelayClient.isRunning()
         if (carrierWasRunning) NativeRelayClient.stop("离开远程页：$reason")
         clearCarrierState()

@@ -133,7 +133,9 @@ object PageBarColor {
     private const val AUTH_CONSENT_LIGHT = 0xFFF8F8F8.toInt()
     private const val AUTH_CONSENT_DARK = 0xFF161616.toInt()
     private const val AUTH_LOGIN_LIGHT = 0xFFF5F6F8.toInt()
-    private const val AUTH_LOGIN_LIGHT_NARROW = 0xFFFFFFFF.toInt()
+    // 2026-11-11 修正（chat.z.ai 1.2.2 取证）：登录页根节点统一 bg-[#F5F6F8]/dark:bg-[#141618]，
+    // 手机端不再单独 bg-white——窄档与宽档同色，#FFFFFF 差 8 级作废。
+    private const val AUTH_LOGIN_LIGHT_NARROW = 0xFFF5F6F8.toInt()
     private const val AUTH_LOGIN_DARK = 0xFF141618.toInt()
     private const val AUTH_ZCODE_LIGHT = 0xFFF8F8F8.toInt()
     private const val AUTH_ZCODE_DARK = 0xFF161616.toInt()

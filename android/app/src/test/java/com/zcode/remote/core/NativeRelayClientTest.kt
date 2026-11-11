@@ -34,12 +34,19 @@ class NativeRelayClientTest {
 
     // ------------------------------------------------------- latest 认证（2026-11-11）
     //
-    // 这两条是"承载在新协议上到底能不能启动"的全部：形状错一个字段，配对永远
-    // 不 matched，而且真机上一次握手要重新扫码——所以形状必须在 JVM 上钉死。
-    // latest 页面（2026-11-11 审计）：URL token 已废除，端点 wss://<host>/ws?mid=…，
-    // client_ts 全毫秒，心跳带 device_sid，鉴权 = auth_challenge/proof。
+    // 这两组是"承载在线上 3.18.0（ws2/token）与 latest canary（/ws/challenge）上
+    // 到底能不能启动"的全部：形状错一个字段，配对永远不 matched，而且真机上一次
+    // 握手要重新扫码——所以两种模式都要在 JVM 上钉死。
 
-    private fun creds() = RelayCreds(
+    private fun tokenCreds() = RelayCreds(
+        wsUrl = "wss://zcode.z.ai/api/v1/remote/ws2?token=<TOKEN>&mid=<MID>",
+        deviceSid = "sid-1",
+        passHash = "",
+        deviceMid = "<MID>",
+        jwt = "<JWT>",
+    )
+
+    private fun challengeCreds() = RelayCreds(
         wsUrl = "wss://zcode.z.ai/ws?mid=<MID>",
         deviceSid = "sid-1",
         passHash = "pass-hash",
@@ -47,12 +54,20 @@ class NativeRelayClientTest {
     )
 
     @Test
-    fun authInitKeepsRoleAndMilliseconds() {
-        val frame = authInitFrame(creds(), nowMs = 1_700_000_000_123L)
+    fun authModeFollowsTheEndpointPath() {
+        // 模式由页面实际拨的端点决定：ws2 → token（线上 3.18.0），/ws 家族 → challenge（canary）。
+        assertEquals(RelayAuthMode.TOKEN, tokenCreds().authMode)
+        assertEquals(RelayAuthMode.CHALLENGE, challengeCreds().authMode)
+        assertEquals(RelayAuthMode.CHALLENGE, challengeCreds().copy(wsUrl = "wss://zcode.z.ai/ws/remote/abc").authMode)
+    }
+
+    @Test
+    fun challengeAuthInitKeepsRoleAndMilliseconds() {
+        val frame = authInitFrame(challengeCreds(), nowMs = 1_700_000_000_123L)
         assertEquals("terminal", frame.getString("role"))
         assertEquals(1_700_000_000_123L, frame.getLong("client_ts"))
         assertEquals("sid-1", frame.getString("device_sid"))
-        // 形状与页面逐字一致：五个键，不多不少。
+        // 形状与 canary 页面逐字一致：五个键，不多不少。
         assertEquals(
             setOf("type", "role", "device_sid", "meta", "client_ts"),
             frame.keys().asSequence().toSet(),
@@ -62,44 +77,60 @@ class NativeRelayClientTest {
     }
 
     @Test
+    fun tokenAuthInitHasNoRoleAndUsesSeconds() {
+        // 线上 3.18.0：auth_init 无 role、client_ts 秒（Math.floor(Date.now()/1e3)）。
+        val frame = authInitFrame(tokenCreds(), nowMs = 1_700_000_000_123L)
+        assertFalse("token 模式没有 role", frame.has("role"))
+        assertEquals(1_700_000_000L, frame.getLong("client_ts"))
+        assertEquals(
+            setOf("type", "device_sid", "meta", "client_ts"),
+            frame.keys().asSequence().toSet(),
+        )
+    }
+
+    @Test
     fun authInitMetaCarriesTheLearnedDesktopVersion() {
         // meta.version = appVersion（桌面版本号）；学到就用，学不到退回 "web"。
-        val learned = authInitFrame(creds(), nowMs = 1L, appVersion = "3.17.2")
-        assertEquals("3.17.2", learned.getJSONObject("meta").getString("version"))
-        val unknown = authInitFrame(creds(), nowMs = 1L, appVersion = null)
+        val learned = authInitFrame(challengeCreds(), nowMs = 1L, appVersion = "3.18.0")
+        assertEquals("3.18.0", learned.getJSONObject("meta").getString("version"))
+        val unknown = authInitFrame(challengeCreds(), nowMs = 1L, appVersion = null)
         assertEquals("web", unknown.getJSONObject("meta").getString("version"))
-        val blank = authInitFrame(creds(), nowMs = 1L, appVersion = "  ")
+        val blank = authInitFrame(challengeCreds(), nowMs = 1L, appVersion = "  ")
         assertEquals("web", blank.getJSONObject("meta").getString("version"))
     }
 
     @Test
-    fun carrierUrlKeepsOnlyTheMidQuery() {
-        // latest 端点没有 URL token：鉴权在 auth_challenge/proof。页面移交的 wsUrl
-        // 带着它自己的查询串（mid、历史遗留 token 等），原生丢掉后只重拼 mid。
-        val base = "wss://zcode.z.ai/ws?mid=page-mid&legacy-token=whatever"
-        assertEquals("wss://zcode.z.ai/ws?mid=mid-1", carrierWsUrl(base, "mid-1"))
-        assertEquals("wss://zcode.z.ai/ws", carrierWsUrl(base, null))
+    fun carrierUrlRebuildsCredentialsPerMode() {
+        // TOKEN：丢掉页面那枚一次性 token，换成现铸的；CHALLENGE：URL 无 token，只重拼 mid。
+        assertEquals(
+            "wss://zcode.z.ai/api/v1/remote/ws2?token=fresh-token&mid=mid-1",
+            carrierWsUrl("wss://zcode.z.ai/api/v1/remote/ws2?token=page-token&mid=page-mid", "fresh-token", "mid-1"),
+        )
+        assertEquals(
+            "wss://zcode.z.ai/ws?mid=mid-1",
+            carrierWsUrl("wss://zcode.z.ai/ws?mid=page-mid&legacy-token=whatever", null, "mid-1"),
+        )
+        assertEquals("wss://zcode.z.ai/ws", carrierWsUrl("wss://zcode.z.ai/ws?mid=page-mid", null, null))
     }
 
     @Test
-    fun heartbeatAndDataFramesMatchThePageShape() {
-        // latest 页面：心跳 {type, device_sid, client_ts(毫秒)}，业务帧外层
-        // {type:'data', payload, client_ts(毫秒)}（页面 sendPairStatusQuery / prepare）。
+    fun heartbeatAndDataFramesMatchBothPageShapes() {
         val now = 1_700_000_000_123L
-        val query = pairStatusQueryFrame("sid-1", now)
-        assertEquals(setOf("type", "device_sid", "client_ts"), query.keys().asSequence().toSet())
-        assertEquals("pair_status_query", query.getString("type"))
-        assertEquals("sid-1", query.getString("device_sid"))
-        assertEquals(now, query.getLong("client_ts"))
-        // 无 sid 时缺省不带字段（页面只在配置了 mid/sid 时才带）。
-        val bare = pairStatusQueryFrame(null, now)
-        assertFalse(bare.has("device_sid"))
 
-        val payload = JSONObject().put("zcode_type", "workspace-bridge-open")
-        val envelope = dataEnvelope(payload, now)
-        assertEquals(setOf("type", "payload", "client_ts"), envelope.keys().asSequence().toSet())
-        assertEquals("data", envelope.getString("type"))
-        assertEquals(now, envelope.getLong("client_ts"))
-        assertEquals(payload, envelope.getJSONObject("payload"))
+        // TOKEN（3.18.0）：心跳 {type, client_ts(秒)}，data 外层秒。
+        val tokenHeartbeat = pairStatusQueryFrame(RelayAuthMode.TOKEN, "sid-1", now)
+        assertEquals(setOf("type", "client_ts"), tokenHeartbeat.keys().asSequence().toSet())
+        assertEquals(1_700_000_000L, tokenHeartbeat.getLong("client_ts"))
+        val tokenEnvelope = dataEnvelope(JSONObject().put("z", 1), now, RelayAuthMode.TOKEN)
+        assertEquals(1_700_000_000L, tokenEnvelope.getLong("client_ts"))
+
+        // CHALLENGE（latest canary）：心跳 {type, device_sid, client_ts(毫秒)}，data 外层毫秒。
+        val challengeHeartbeat = pairStatusQueryFrame(RelayAuthMode.CHALLENGE, "sid-1", now)
+        assertEquals(setOf("type", "device_sid", "client_ts"), challengeHeartbeat.keys().asSequence().toSet())
+        assertEquals(now, challengeHeartbeat.getLong("client_ts"))
+        val bare = pairStatusQueryFrame(RelayAuthMode.CHALLENGE, null, now)
+        assertFalse(bare.has("device_sid"))
+        val challengeEnvelope = dataEnvelope(JSONObject().put("z", 1), now, RelayAuthMode.CHALLENGE)
+        assertEquals(now, challengeEnvelope.getLong("client_ts"))
     }
 }
