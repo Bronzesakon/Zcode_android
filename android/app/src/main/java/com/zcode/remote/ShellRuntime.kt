@@ -2481,18 +2481,14 @@ object ShellRuntime {
                 }
                 "relaycreds" -> {
                     // 原生承载（原生直连 relay）凭证：注入层移交，仅驻内存。
-                    // 任何日志路径都不得打印这些字段（sid/hash/mid/token 红线）。
+                    // 任何日志路径都不得打印这些字段（sid/hash/mid 红线）。
+                    // latest 协议（2026-11-11）：URL token 已废除，鉴权全靠
+                    // auth_challenge/proof，**passHash 必有**——没有它承载无法启动。
                     val data = root.optJSONObject("data") ?: return
                     val wsUrl = data.optString("url")
                     val deviceSid = data.optString("deviceSid")
                     val passHash = data.optString("passHash")
-                    // 3.16.1+：链接里没有 `hash`，认证改由 `ws2?token=…` 承担。两者留一即可，
-                    // 少了这一条 token 模式永远进不来（旧代码只认 passHash）。
-                    // 2026-11-05：页面移交的是 JWT（token 一次性，原生每次连接现铸）。
-                    val jwt = data.optString("jwt").ifBlank { null }
-                    if (wsUrl.isEmpty() || deviceSid.isEmpty() ||
-                        (passHash.isEmpty() && jwt == null)
-                    ) {
+                    if (wsUrl.isEmpty() || deviceSid.isEmpty() || passHash.isEmpty()) {
                         Diagnostics.log("warn", "承载: relaycreds 字段不全，忽略")
                         return
                     }
@@ -2505,14 +2501,10 @@ object ShellRuntime {
                         deviceSid = deviceSid,
                         passHash = passHash,
                         deviceMid = data.optString("deviceMid").ifBlank { null },
-                        jwt = jwt,
                     )
                     NativeRelayClient.sessionsSink = { update -> acceptNativeSessions(update) }
                     mainHandler.post { maybeStartHandoffCarrier(handoff.epoch) }
-                    Diagnostics.log(
-                        "info",
-                        "承载: relay 凭证已接收（仅内存，${if (jwt != null) "jwt" else "legacy"} 模式）",
-                    )
+                    Diagnostics.log("info", "承载: relay 凭证已接收（仅内存，HMAC challenge 模式）")
                 }
                 "pagestate" -> {
                     // Which visual state the page is in, and which theme it

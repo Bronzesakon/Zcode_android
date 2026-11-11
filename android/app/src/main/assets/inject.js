@@ -381,17 +381,11 @@
         var sid = query.get('sid') || '';
         var hash = query.get('hash') || '';
         var mid = query.get('mid') || '';
-        // 2026-11-05 真机实证（CDP）：relay token 是**一次性**的——同一枚第二次连接
-        // 直接 1006；而拿 JWT 现铸一枚新 token 可以并存，页面自己的 socket 不受影响。
-        // 所以交给原生的**不是**页面那枚已消费的 token，而是 JWT：原生每次连接前
-        // 自己 POST /api/v1/remote/token 铸新的。页面完全自洽，壳不再抢它的凭证。
-        var jwt = '';
-        try {
-            jwt = G.localStorage ? (G.localStorage.getItem('zcodejwttoken') || '') : '';
-        } catch (e) {
-            jwt = '';
-        }
-        if (!sid || (!hash && !jwt)) {
+        // latest 协议（2026-11-11 审计）：URL token 已废除——relay 端点是
+        // `wss://<host>/ws?mid=…`，鉴权走 auth_challenge/HMAC proof，proof 的钥匙
+        // 就是 URL 上的 `hash`。页面自己也是这么连的，壳只移交同源凭证，不碰它的连接。
+        // （2026-11-05 那轮"JWT 现铸 token"的移交已随 token 机制一起作废。）
+        if (!sid || !hash) {
             return;
         }
         relayCredsPosted = true;
@@ -399,11 +393,9 @@
             url: stripCredentialQuery(lastRelayUrl),
             deviceSid: sid,
             passHash: hash,
-            deviceMid: mid,
-            // 凭证级内容：只走内存，任何日志路径都不带它。
-            jwt: jwt
+            deviceMid: mid
         });
-        diag('info', '承载: JWT 已移交原生（仅内存，不落日志；原生自行铸 token）');
+        diag('info', '承载: 凭证已移交原生（仅内存，不落日志；原生走 challenge/proof）');
     }
 
     /** 去掉 WS URL 上的凭证类查询参数；原生只拿 host/path 作为拨号基址。 */

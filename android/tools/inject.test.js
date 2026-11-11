@@ -2856,30 +2856,27 @@ test('闸门①：没有记忆时不动 history.state（不把用户拽进对话
     }
 });
 
-test('承载凭证：移交 JWT（不复用页面那枚一次性 token），url 去掉凭证查询串', () => {
-    // 2026-11-05 真机 CDP：relay token 一次性——复用页面那枚第二次连接直接 1006。
-    // 原生必须拿 JWT 自己现铸；页面 token 绝不外流。
-    globalThis.localStorage = {
-        getItem: (k) => (k === 'zcodejwttoken' ? 'jwt-abc' : null),
-        setItem: () => {},
-        removeItem: () => {},
-    };
+test('承载凭证：移交 hash（latest 协议 challenge/proof 的钥匙），url 去掉凭证查询串', () => {
+    // 2026-11-11 审计：URL token 已废除，relay 端点 wss://<host>/ws?mid=…，鉴权走
+    // auth_challenge/HMAC proof——钥匙就是页面 URL 上的 hash。壳只移交同源凭证，
+    // 绝不碰页面自己的连接；JWT 通道随 token 机制一起作废。
     const page = setupPage();
+    const prevLocation = globalThis.location;
+    globalThis.location = {href: 'https://zcode.z.ai/remote/v4?sid=sid-1&hash=hash-abc&mid=mid-1'};
     try {
-        const socket = new globalThis.WebSocket(
-            'wss://zcode.z.ai/api/v1/remote/ws2?token=tok-abc&mid=mid-1');
-        socket.send(JSON.stringify({type: 'auth_init', device_sid: 'sid-1'}));
+        const socket = new globalThis.WebSocket('wss://zcode.z.ai/ws?mid=mid-1');
         const creds = findPost(page.posts, 'relaycreds').at(-1);
-        assert.ok(creds, 'JWT must be handed over');
-        assert.strictEqual(creds.data.deviceSid, 'redacted', 'sid comes from the page URL');
-        assert.strictEqual(creds.data.jwt, 'jwt-abc');
-        assert.ok(!('authToken' in creds.data), 'the page token must never be reused');
-        assert.ok(!String(creds.data.url).includes('token='),
+        assert.ok(creds, 'hash must be handed over');
+        assert.strictEqual(creds.data.deviceSid, 'sid-1', 'sid comes from the page URL');
+        assert.strictEqual(creds.data.passHash, 'hash-abc');
+        assert.strictEqual(creds.data.deviceMid, 'mid-1');
+        assert.ok(!('jwt' in creds.data), 'the jwt channel is retired with the token scheme');
+        assert.ok(!String(creds.data.url).includes('hash=') && !String(creds.data.url).includes('mid='),
             'url must be stripped of credential query params');
-        assert.ok(!JSON.stringify(findPost(page.posts, 'diag')).includes('jwt-abc'),
-            'the JWT must never reach the diagnostic log');
+        assert.ok(!JSON.stringify(findPost(page.posts, 'diag')).includes('hash-abc'),
+            'the hash must never reach the diagnostic log');
     } finally {
-        delete globalThis.localStorage;
+        globalThis.location = prevLocation;
         page.teardown();
     }
 });

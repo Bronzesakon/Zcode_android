@@ -46,9 +46,10 @@
 
 ### 2.2 最小功能集（承载拔）
 
-- [x] 给 `NativeRelayClient` 补 **ws2/token 认证**（注入层移交页面实际使用的 URL + token；保留 legacy 回退）。
-      → 2026-11-04：`RelayCreds.authToken` + `tokenMode`；`auth_init` 无 `role`、`client_ts` 用秒；
-      `auth_challenge` 在 token 模式忽略；`auth_ack` 校验 `device_sid`；心跳 10s → **5s**。
+- [x] ~~给 `NativeRelayClient` 补 **ws2/token 认证**~~（**已撤销 2026-11-11**：latest 页面废除
+      URL token，见 `docs/android/3.17.2-relay-audit.md` §5。现为 challenge-response：
+      端点 `wss://<host>/ws?mid=`、auth_init 恒 role+毫秒、心跳带 device_sid、client_ts 全毫秒；
+      凭证移交只认 `passHash`，JWT 通道作废）。
       `inject.js` 的凭证移交不再要求 `hash`（3.17.1 链接没有它）。
 - [x] **交还不变式**：停承载 → 确认 socket close → 才允许页面重载/重拨（见 2.3）。
       → `NativeRelayClient.stopAndAwaitClose()`（local cancel 的 `onClosed/onFailure` 即确认，
@@ -163,7 +164,8 @@
 
 **已被现有代码覆盖（审计反证批次 1 的移植正确）**：
 
-- relay 已重写为 **V2 token 传输**：`/api/v1/remote/ws2` 同源连接、短 token 走 `?token=`、
+- ~~relay 已重写为 **V2 token 传输**~~（**已撤销 2026-11-11**：latest 改 `wss://<host>/ws` 无 token，
+  见 3.17.2-relay-audit.md §5）：
   `auth_challenge`/HMAC proof 整族消失、`auth_init` 无 `role`、`client_ts` 秒——
   `NativeRelayClient` 的 token 模式（批次 1）与此一致。
 - 心跳 **5s**、ack 看门狗 **15s**——`HEARTBEAT_INTERVAL_MS` 已是 5s/15s。
