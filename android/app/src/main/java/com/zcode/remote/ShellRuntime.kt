@@ -2926,12 +2926,8 @@ object ShellRuntime {
     /** Keeps the foreground service notification in step with the task list. */
     fun updateServiceNotification(running: List<TaskStore.RunningNotification> = currentRunning()) {
         if (!serviceRunning) return
-        val text = if (running.isEmpty()) {
-            appContext.getString(R.string.keepalive_text_idle)
-        } else {
-            Notifier.runningBody(running)
-        }
-        notifier.postServiceNotification(notifier.buildServiceNotification(running.size, text))
+        // 2026-11-12：常驻通知只留一行标题（正文与分任务卡重复）。
+        notifier.postServiceNotification(notifier.buildServiceNotification(running.size))
     }
 
     private fun currentRunning(): List<TaskStore.RunningNotification> = store.runningNotifications()

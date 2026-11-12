@@ -35,7 +35,7 @@ class KeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = ShellRuntime.notifier()
-            .buildServiceNotification(0, getString(R.string.keepalive_text_idle))
+            .buildServiceNotification(0)
         try {
             ServiceCompat.startForeground(
                 this,

@@ -101,5 +101,4 @@
     <string name="keepalive_channel_name">后台连接</string>
     <string name="keepalive_channel_desc">保持与桌面端的连接，以持续接收任务状态</string>
     <string name="keepalive_title">ZCode 远程正在后台运行</string>
-    <string name="keepalive_text_idle">保持与桌面的连接</string>
 </resources>

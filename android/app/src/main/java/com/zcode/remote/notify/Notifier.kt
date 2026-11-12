@@ -161,8 +161,13 @@ class Notifier(private val context: Context) {
 
     // ------------------------------------------------------------ service state
 
-    /** The foreground service notification (also the idle "connected" state). */
-    fun buildServiceNotification(runningCount: Int, text: String): android.app.Notification {
+    /**
+     * The foreground service notification (also the idle "connected" state).
+     *
+     * 2026-11-12 用户拍板：正文详情与分任务卡重复，常驻通知只留一行标题——
+     * 不设 contentText / BigTextStyle，展开态也就是标题一行。
+     */
+    fun buildServiceNotification(runningCount: Int): android.app.Notification {
         val intent = Intent(context, MainActivity::class.java)
         val pending = PendingIntent.getActivity(
             context,
@@ -178,8 +183,6 @@ class Notifier(private val context: Context) {
         return NotificationCompat.Builder(context, CHANNEL_KEEPALIVE)
             .setSmallIcon(R.drawable.ic_stat_zcode)
             .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(pending)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -567,16 +570,8 @@ class Notifier(private val context: Context) {
 
         private const val REQUEST_SERVICE = 10
 
-        /**
-         * Describes a running task for the service notification body. Uses
-         * [TaskStore.RunningNotification.title], which already carries the status
-         * prefix — the body must not repeat it.
-         */
-        fun runningBody(tasks: List<TaskStore.RunningNotification>): String {
-            if (tasks.isEmpty()) return ""
-            val lines = tasks.take(5).map { "• ${it.title} — ${it.body}" }
-            val text = lines.joinToString("\n")
-            return if (text.length > 600) text.take(597) + "…" else text
-        }
     }
+
+    // runningBody（常驻通知的多行正文）已随 2026-11-12 的常驻精简一起删除：
+    // 详情由分任务卡承载，常驻只留标题。
 }
