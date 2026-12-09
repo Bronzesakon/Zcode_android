@@ -4,6 +4,12 @@
 
 发版流程（2026-09-27 起）：日常推 `main` 分支（CI 把最新 APK **覆写**到滚动预发布 Release `android-pre`：固定资产名 + 移动 tag + 刷新标题/说明与推送、编译时间；`versionCode`/`versionName` 取构建时间）；正式版更新本文件顶部段落（须与 `gradle.properties` 的 `zcodeBaseVersion` 一致）后 `git tag vX.Y.Z` 推送，CI 读取 `## [X.Y.Z]` 段落作为 Release 说明。原 `pre` 分支已存档为 `debug-history-archive`（停在 2026-09-18 定档封线态），不再推送。
 
+## [Unreleased]
+
+### Fixed
+- 关闭「监听网页与后台承载」时同步停止 `KeepAliveService` 并取消常驻通知；清空 900ms 节流与完成观察窗队列，拒绝开关关闭后的服务重启、页面重载和迟到回调重新发通知。重新开启时恢复前台保活服务。
+- 补齐官方 4.0.0「另存为」的 Blob 落盘链路：document-start 捕获 `blob:` 下载点击，经原生桥分块写入缓存，再用系统 `ACTION_CREATE_DOCUMENT` 选择器保存；保留 http(s) 的 `DownloadManager` 路径，并增加文件读取 RPC 的失败诊断。单文件上限 50 MiB，真机端到端**未验证**。3.17.1/4.0.0/旧桌面 file 通道线格式审计未发现静态不兼容，不引入协议转译。
+
 ## [1.0.0] - 2026-09-10
 
 首个版本：安卓薄壳（WebView 套壳 + WebSocket 协议层注入），补齐鸿蒙版没有的通知与后台保活。

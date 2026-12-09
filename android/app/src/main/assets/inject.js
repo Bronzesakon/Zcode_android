@@ -2263,6 +2263,8 @@
 
     /** Upload-named page RPCs get explicit lines: that is the file-send chain. */
     var UPLOAD_RPC_RE = /upload|attachment|artifact/i;
+    /** 4.0「另存为」先走 file.stat/readFileRange；失败原因必须能从壳日志定位。 */
+    var FILE_READ_RPC_RE = /^file\.(?:stat|readFileRange)$/;
 
     /**
      * 进对话信标（页面自己发出的会话请求）。已有在跑的判定窗就不重置——
@@ -2290,13 +2292,27 @@
         if (UPLOAD_RPC_RE.test(call.name)) {
             diag('info', '页面上传调用开始：' + call.name);
         }
+        if (FILE_READ_RPC_RE.test(call.name)) {
+            diag('debug', '页面文件读取调用开始：' + call.name);
+        }
         if (FALLBACK_ENTRY_METHODS[call.name]) {
             noteConversationEntryBeacon(call.name, call.args);
         }
     }
 
     function notePageRpcResult(result) {
-        if (!result || !UPLOAD_RPC_RE.test(result.name)) {
+        if (!result) {
+            return;
+        }
+        if (FILE_READ_RPC_RE.test(result.name)) {
+            if (result.ok) {
+                diag('debug', '页面文件读取调用完成 ' + Math.round(result.cost || 0) + 'ms：' + result.name);
+            } else {
+                diag('warn', '页面文件读取调用失败 ' + Math.round(result.cost || 0) + 'ms：' + result.name +
+                    (result.message ? ' · ' + String(result.message).substring(0, 160) : ''));
+            }
+        }
+        if (!UPLOAD_RPC_RE.test(result.name)) {
             return;
         }
         if (result.ok) {

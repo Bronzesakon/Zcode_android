@@ -101,6 +101,7 @@ object ShellRuntime {
     private var pendingFlush: Runnable? = null
     private var lastPublishAt = 0L
 
+    @Volatile
     private var serviceRunning = false
 
     /**
@@ -933,7 +934,7 @@ object ShellRuntime {
         val head = RelayWire.progressHeadOf(text)
         if (head.isEmpty()) return
         // 同一条静默窗：分块到达的正文不该有半截词先上卡片。
-        schedulePreview(key, sessionId, head, "页面正文") { true }
+        schedulePreview(key, sessionId, head, "页面正文") { prefs.nativeCore }
     }
 
     private fun startLiveProgressPolling() {
@@ -2396,7 +2397,8 @@ object ShellRuntime {
         appContext = context.applicationContext
         prefs = Prefs(appContext)
         notifier = Notifier(appContext)
-        notifier.ensureChannels()
+        notifier.ensureChannels(adoptOrphans = prefs.nativeCore)
+        if (!prefs.nativeCore) notifier.clearAll()
         startPageLinkWatchdog()
     }
 
@@ -2412,7 +2414,8 @@ object ShellRuntime {
      */
     /**
      * 原生核心总开关：关 = 不再监听页面（承载/通知/会话/心跳泵全部停），
-     * 只保留界面注入。切换后立刻重载页面，注入层按新 config 重新 boot。
+     * 停止前台保活服务并清掉常驻通知，只保留界面注入。
+     * 切换后立刻重载页面，注入层按新 config 重新 boot。
      */
     fun setNativeCoreEnabled(enabled: Boolean) {
         if (prefs.nativeCore == enabled) return
@@ -2421,8 +2424,11 @@ object ShellRuntime {
             stopCarrierAndCloseWindow("原生核心开关关闭")
             stopHeartbeatPump()
             store.reset()
-            notifier.clearAll()
+            clearPendingNotificationUpdates()
+            stopKeepAliveService()
             dismissHandoffCover("原生核心开关关闭")
+        } else if (!prefs.remoteUrl.isNullOrEmpty()) {
+            ensureServiceRunning(appContext)
         }
         // 用户重新开关一次等于"重新试一次"：清掉上一轮的被踢让路状态。
         carrierYieldedToPage = false
@@ -2432,7 +2438,7 @@ object ShellRuntime {
 
     /** 总开关关闭时要忽略的"监听型"帧；pagestate/versiongate/desktopversion/diag 是界面与导航所需，保留。 */
     private val CORE_EVENTS = setOf(
-        "sessions", "status", "liveness", "convtext", "pagews", "relaycreds", "pagefailure",
+        "sessions", "status", "liveness", "convtext", "controllertasks", "pagews", "relaycreds", "pagefailure",
     )
 
     fun onBridgeMessage(json: String) {
@@ -2698,6 +2704,7 @@ object ShellRuntime {
 
     /** 原生承载原生任务事件入口（M3c）：更新形状与注入层 post('sessions') 同构。 */
     fun acceptNativeSessions(update: JSONObject) {
+        if (!prefs.nativeCore) return
         onSessions(update)
     }
 
@@ -2717,6 +2724,7 @@ object ShellRuntime {
     private var lastPageLiveRunning = -1
 
     private fun onPageControllerFrame(wire: JSONObject) {
+        if (!prefs.nativeCore) return
         if (!pageControllerTasks.applyWire(wire)) return
         val tasks = pageControllerTasks.liveTasks()
         val running = tasks.count { it.phase in com.zcode.remote.core.NotifyState.RUNNING_PHASES }
@@ -2822,42 +2830,71 @@ object ShellRuntime {
     }
 
     private fun applyUpdate(update: TaskStore.Update) {
-        // Completions and attention go out immediately: they are the reason the
-        // app exists, and a delay would be user-visible.
-        for (event in update.completed) {
-            notifier.notifyCompleted(event)
-            Diagnostics.info("任务完成: ${event.task.displayTitle}")
+        // 所有通知发布的总闸。桥线程/原生回调可能晚于开关关闭到达，
+        // 只拦 onBridgeMessage 会漏掉已排队或正在 in-flight 的更新。
+        // 与 clearPendingNotificationUpdates() 共用 lock：要么先发完再由关开关清掉，
+        // 要么直接看到关闭，不能出现"清完又补发"的竞态。
+        synchronized(lock) {
+            if (!prefs.nativeCore) return
+            // Completions and attention go out immediately: they are the reason the
+            // app exists, and a delay would be user-visible.
+            for (event in update.completed) {
+                notifier.notifyCompleted(event)
+                Diagnostics.info("任务完成: ${event.task.displayTitle}")
+            }
+            for (event in update.attention) {
+                notifier.notifyAttention(event)
+                Diagnostics.info("任务等待确认: ${event.task.displayTitle}")
+            }
+            // The ongoing list also changes on every preview delta (several times a
+            // second). A completion or attention event, by contrast, changes the
+            // list in a way the user is actively watching for — publish those at
+            // once and let only the chatter be throttled.
+            val urgent = update.completed.isNotEmpty() || update.attention.isNotEmpty()
+            // 观察窗到期要回来一趟（见 [scheduleCompletionFlush]）：任务结束后不再有新帧，这一拍
+            // 就是「已完成」唯一能出现的时机。放在这里的顺序无关紧要，但**必须在提前 return 之前**。
+            scheduleCompletionFlush(update.nextFlushAtMs)
+            // **空更新（"无变化"）绝不能发布**：TaskStore 用"四个列表全空"表示什么都没变，
+            // 而 [enqueueOngoing] 把 `running` 当作**当前运行集**——一个空列表会把已发布的
+            // 运行集抹成 0（流体云卡片随之被系统收回，下一拍再提升即"重建"）。
+            // 真正的"运行集变空"一定带 removedIds（见 TaskStore.buildUpdate），不会被这条挡住。
+            if (!urgent && update.running.isEmpty() && update.removedIds.isEmpty()) return
+            if (update.running.isNotEmpty()) {
+                mainHandler.post { maybeStartHandoffCarrier(handoff.epoch) }
+            }
+            enqueueOngoing(update, throttled = !urgent)
         }
-        for (event in update.attention) {
-            notifier.notifyAttention(event)
-            Diagnostics.info("任务等待确认: ${event.task.displayTitle}")
-        }
-        // The ongoing list also changes on every preview delta (several times a
-        // second). A completion or attention event, by contrast, changes the
-        // list in a way the user is actively watching for — publish those at
-        // once and let only the chatter be throttled.
-        val urgent = update.completed.isNotEmpty() || update.attention.isNotEmpty()
-        // 观察窗到期要回来一趟（见 [scheduleCompletionFlush]）：任务结束后不再有新帧，这一拍
-        // 就是「已完成」唯一能出现的时机。放在这里的顺序无关紧要，但**必须在提前 return 之前**。
-        scheduleCompletionFlush(update.nextFlushAtMs)
-        // **空更新（"无变化"）绝不能发布**：TaskStore 用"四个列表全空"表示什么都没变，
-        // 而 [enqueueOngoing] 把 `running` 当作**当前运行集**——一个空列表会把已发布的
-        // 运行集抹成 0（流体云卡片随之被系统收回，下一拍再提升即"重建"）。
-        // 真正的"运行集变空"一定带 removedIds（见 TaskStore.buildUpdate），不会被这条挡住。
-        if (!urgent && update.running.isEmpty() && update.removedIds.isEmpty()) return
-        if (update.running.isNotEmpty()) {
-            mainHandler.post { maybeStartHandoffCarrier(handoff.epoch) }
-        }
-        enqueueOngoing(update, throttled = !urgent)
     }
 
     /** 观察窗到期时回来算一次（见 [NotifyState.COMPLETION_HOLD_MS]）。 */
-    private val completionFlush = Runnable { applyUpdate(store.flushDueCompletions()) }
+    private val completionFlush = Runnable {
+        if (prefs.nativeCore) applyUpdate(store.flushDueCompletions())
+    }
 
     private fun scheduleCompletionFlush(atMs: Long) {
         mainHandler.removeCallbacks(completionFlush)
         if (atMs <= 0L) return
         mainHandler.postDelayed(completionFlush, (atMs - System.currentTimeMillis()).coerceAtLeast(0L))
+    }
+
+    /**
+     * 关闭原生核心时，把所有还能继续发通知的异步工作一次性摘掉。
+     *
+     * 与 [applyUpdate]/[flushOngoing] 共用 [lock]：如果某一拍已经在发布，关开关会等它发布完
+     * 再 `clearAll()`；如果关开关先拿到锁，后来的发布只会看到 `nativeCore=false`。
+     * 只 `cancelAll()` 不摘 Runnable，900ms 节流拍或完成观察窗会把通知重新补回来。
+     */
+    private fun clearPendingNotificationUpdates() {
+        synchronized(lock) {
+            mainHandler.removeCallbacks(completionFlush)
+            pendingFlush?.let { mainHandler.removeCallbacks(it) }
+            pendingFlush = null
+            pendingRemovedIds.clear()
+            pendingCompleted = emptyList()
+            latestRunning = emptyList()
+            lastPublishAt = 0L
+            notifier.clearAll()
+        }
     }
 
     /**
@@ -2893,6 +2930,12 @@ object ShellRuntime {
         // declarations that are read outside it.
         val snapshot = synchronized(lock) {
             pendingFlush = null
+            if (!prefs.nativeCore) {
+                pendingRemovedIds.clear()
+                pendingCompleted = emptyList()
+                latestRunning = emptyList()
+                return
+            }
             val running = latestRunning
             val removed = pendingRemovedIds.toList()
             val completed = pendingCompleted
@@ -2912,22 +2955,29 @@ object ShellRuntime {
                     "（移除后运行集 ${snapshot.first.size} 个：$after）",
             )
         }
-        notifier.syncRunningTasks(
-            TaskStore.Update(
-                running = snapshot.first,
-                removedIds = snapshot.second,
-                completed = snapshot.third,
-                attention = emptyList(),
+        synchronized(lock) {
+            // 快照取出后、真正发布前，开关可能已关闭。与 clearPendingNotificationUpdates()
+            // 共用锁，保证关闭后的 clearAll() 一定是最后一次通知操作。
+            if (!prefs.nativeCore) return
+            notifier.syncRunningTasks(
+                TaskStore.Update(
+                    running = snapshot.first,
+                    removedIds = snapshot.second,
+                    completed = snapshot.third,
+                    attention = emptyList(),
+                )
             )
-        )
-        updateServiceNotification(snapshot.first)
+            updateServiceNotification(snapshot.first)
+        }
     }
 
     /** Keeps the foreground service notification in step with the task list. */
     fun updateServiceNotification(running: List<TaskStore.RunningNotification> = currentRunning()) {
-        if (!serviceRunning) return
-        // 2026-11-12：常驻通知只留一行标题（正文与分任务卡重复）。
-        notifier.postServiceNotification(notifier.buildServiceNotification(running.size))
+        synchronized(lock) {
+            if (!prefs.nativeCore || !serviceRunning) return
+            // 2026-11-12：常驻通知只留一行标题（正文与分任务卡重复）。
+            notifier.postServiceNotification(notifier.buildServiceNotification(running.size))
+        }
     }
 
     private fun currentRunning(): List<TaskStore.RunningNotification> = store.runningNotifications()
@@ -2939,7 +2989,7 @@ object ShellRuntime {
      * foreground: Android 12+ refuses a background start.
      */
     fun ensureServiceRunning(context: Context) {
-        if (serviceRunning) return
+        if (!prefs.nativeCore || serviceRunning) return
         val intent = Intent(context, KeepAliveService::class.java)
         try {
             // minSdk = 26（= O）⇒ 版本判断恒真，前台服务版永远是对的那条。
@@ -2951,16 +3001,30 @@ object ShellRuntime {
         }
     }
 
+    /** 关总开关时无条件发停止请求，连尚未 onCreate 的 pending start 一起收掉。 */
+    private fun stopKeepAliveService() {
+        try {
+            val stopped = appContext.stopService(Intent(appContext, KeepAliveService::class.java))
+            serviceRunning = false
+            Diagnostics.info(
+                if (stopped) "后台保活服务已停止" else "后台保活服务停止请求已处理（当前无运行实例）"
+            )
+        } catch (e: Exception) {
+            serviceRunning = false
+            Diagnostics.log("warn", "停止保活服务失败: ${e.message}")
+        }
+    }
+
     fun onServiceCreated() {
-        serviceRunning = true
+        serviceRunning = prefs.nativeCore
     }
 
     fun onServiceDestroyed() {
         serviceRunning = false
-        Diagnostics.log("warn", "保活服务被系统销毁")
+        Diagnostics.log("warn", "保活服务已销毁")
     }
 
-    fun isServiceRunning(): Boolean = serviceRunning
+    fun isServiceRunning(): Boolean = serviceRunning && prefs.nativeCore
 
     /**
      * Called when the page (re)loads: the injected layer starts from scratch.
@@ -2982,8 +3046,11 @@ object ShellRuntime {
     /** Called when a fresh page has finished loading and re-subscribed. */
     fun onPageReloaded() {
         val update = store.reset()
-        notifier.syncRunningTasks(update)
-        updateServiceNotification(emptyList())
+        synchronized(lock) {
+            if (!prefs.nativeCore) return
+            notifier.syncRunningTasks(update)
+            updateServiceNotification(emptyList())
+        }
     }
 
     /**

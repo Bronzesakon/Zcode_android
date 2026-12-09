@@ -42,6 +42,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.zcode.remote.core.BlobSavePolicy
 import com.zcode.remote.core.DesktopVersion
 import com.zcode.remote.core.Diagnostics
 import com.zcode.remote.core.DownloadPlan
@@ -192,6 +193,13 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris -> deliverPickedFiles(uris) }
 
+    /** 4.0「另存为」生成的 Blob 经页面桥分块写入缓存后，由这个选择器落盘。 */
+    private val createDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri -> blobSaveManager?.onDocumentSelected(uri) }
+
+    private var blobSaveManager: BlobSaveManager? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Must precede setContentView: see enableThemeEdgeToEdge().
         enableThemeEdgeToEdge()
@@ -205,6 +213,8 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         webView = binding.webview
+        blobSaveManager = BlobSaveManager(this, { webView }, createDocumentLauncher)
+        savedInstanceState?.let { blobSaveManager?.restoreState(it) }
         // targetSdk 35 forces edge-to-edge. The top inset becomes the page's top
         // padding so the page's own header is not covered by the status bar's
         // clock; the bottom is left immersed on purpose (see the function).
@@ -559,7 +569,16 @@ class MainActivity : AppCompatActivity() {
         // 停在空白页（D2 只是把链接"放行"进 WebView，真正把文件拿下来靠这里）。
         // configureWebView() 在首建与渲染器重建两条路径上都会跑，所以 listener 两边都在。
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            enqueueDownload(url, userAgent, contentDisposition, mimeType)
+            if (BlobSavePolicy.isAllowedUrl(url)) {
+                // 正常路径由 document-start 的 anchor click hook 接走；这里兜住
+                // 任何仍触发 DownloadListener 的 blob:，文件名只能退回 header/通配。
+                val name = DownloadPlan.fileNameOf(
+                    "https://blob.invalid/download", contentDisposition, mimeType,
+                )
+                blobSaveManager?.begin(url, name, mimeType)
+            } else {
+                enqueueDownload(url, userAgent, contentDisposition, mimeType)
+            }
         }
     }
 
@@ -683,7 +702,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun ensureInjectionScript(): String? {
         injectionScript?.let { return it }
-        val body = (readAsset("zcode-protocol.js") ?: "") + "\n" + (readAsset("inject.js") ?: "")
+        val body = (readAsset("blob-save.js") ?: "") + "\n" +
+            (readAsset("zcode-protocol.js") ?: "") + "\n" + (readAsset("inject.js") ?: "")
         if (body.isBlank()) return null
         // 补注已安装文档时连协议工厂也跳过，避免重复创建编码器与 CRC 表。
         // 路径闸：document-start 的规则覆盖整个 *.z.ai，而登录授权页（chat.z.ai）
@@ -719,7 +739,9 @@ class MainActivity : AppCompatActivity() {
     private fun setBridgeAttached(attached: Boolean) {
         if (attached == bridgeAttached) return
         if (attached) {
-            webView.addJavascriptInterface(WebAppBridge(prefs), BRIDGE_NAME)
+            webView.addJavascriptInterface(
+                WebAppBridge(prefs, blobSaveManager), BRIDGE_NAME,
+            )
         } else {
             webView.removeJavascriptInterface(BRIDGE_NAME)
         }
@@ -992,8 +1014,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        blobSaveManager?.saveState(outState)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
         foregroundArrivalEpoch?.let { ShellRuntime.cancelForegroundArrival(it) }
+        blobSaveManager?.onDestroy(isFinishing)
         // A callback that outlives the WebView would leak it, and the page would
         // sit waiting on that input forever.
         pendingFileCallback?.onReceiveValue(null)

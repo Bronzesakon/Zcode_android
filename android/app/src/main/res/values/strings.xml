@@ -43,6 +43,11 @@
     <string name="upload_album">相册</string>
     <string name="upload_file">文件</string>
     <string name="upload_hint">可选择图片或文件</string>
+    <string name="save_file_saved">文件已保存</string>
+    <string name="save_file_failed">文件保存失败，请重试</string>
+    <string name="save_file_busy">请先完成当前文件保存</string>
+    <string name="save_file_too_large">暂不支持保存超过 50 MiB 的文件</string>
+    <string name="save_file_invalid">无法保存此页面文件</string>
 
     <!-- settings -->
     <string name="settings_section_connection">连接</string>
@@ -58,7 +63,7 @@
     <string name="settings_section_native_core">原生核心</string>
     <string name="settings_native_core">监听网页与后台承载</string>
     <string name="settings_native_core_on">开 · 后台承载、任务通知、会话监听</string>
-    <string name="settings_native_core_off">关 · 只保留状态栏着色、滚动条、刷新按钮</string>
+    <string name="settings_native_core_off">关 · 仅界面注入，无后台保活与常驻通知</string>
     <string name="settings_section_keepalive">后台保活</string>
     <string name="settings_battery_optimization">电池优化白名单</string>
     <string name="settings_battery_exempt">已加入白名单</string>

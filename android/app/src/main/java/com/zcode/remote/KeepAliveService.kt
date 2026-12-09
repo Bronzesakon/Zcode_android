@@ -22,18 +22,30 @@ import com.zcode.remote.notify.Notifier
  *
  * Note what this service does NOT do: it does not own the WebView, and it does
  * not stop itself when the task is removed from recents. Both are deliberate —
- * the socket only survives as long as the process does.
+ * the socket only survives as long as the process does. It only runs while the
+ * native-core switch is on; a late/sticky start after the switch is turned off
+ * removes the foreground notification and exits with START_NOT_STICKY.
  */
 class KeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
         ShellRuntime.init(this)
-        ShellRuntime.notifier().ensureChannels()
+        if (ShellRuntime.prefs().nativeCore) {
+            ShellRuntime.notifier().ensureChannels()
+        }
         ShellRuntime.onServiceCreated()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!ShellRuntime.prefs().nativeCore) {
+            // 开关关闭后，系统仍可能补投一次 start，或按 START_STICKY 重建服务。
+            // 前台服务不能静默运行：先撤通知，再永久退出本次重启链。
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            Diagnostics.info("原生核心已关闭，保活服务退出")
+            return START_NOT_STICKY
+        }
         val notification = ShellRuntime.notifier()
             .buildServiceNotification(0)
         try {

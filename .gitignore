@@ -59,3 +59,6 @@ captures/
 
 # 外部代理/工具的记忆目录
 /.workbuddy/
+
+# 本机 MCP 配置（绝对路径，随机器变化）
+/.zcode/

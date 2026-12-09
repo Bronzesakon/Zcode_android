@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Mechanical Kotlin sanity checks: brace balance, package/dir match, duplicates,
-plus one wiring invariant that no test can see.
+plus wiring invariants that no JVM test can see.
 
-A full Kotlin compile needs the Android SDK, which this project deliberately does
-not install locally. These checks cannot prove the code compiles, but they do
-catch the failure mode that hand-editing tends to produce - a stray brace from a
-botched replacement - before it costs a CI round trip.
+A full Kotlin compile needs the Android SDK. These checks are the fast preflight:
+they catch the failure mode that hand-editing tends to produce - a stray brace from
+a botched replacement - before it costs a CI round trip.
 """
 import glob
 import os
@@ -18,6 +17,11 @@ APOS = chr(39)
 BACKTICK = chr(96)
 
 MAIN_ACTIVITY = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'MainActivity.kt')
+WEB_APP_BRIDGE = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'WebAppBridge.kt')
+BLOB_SAVE_MANAGER = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'BlobSaveManager.kt')
+BLOB_SAVE_SCRIPT = os.path.join('app', 'src', 'main', 'assets', 'blob-save.js')
+SHELL_RUNTIME = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'ShellRuntime.kt')
+KEEP_ALIVE_SERVICE = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'KeepAliveService.kt')
 INJECTION_RESET_CALL = 'ShellRuntime.onPageStarted()'
 
 
@@ -114,6 +118,174 @@ def check_injection_reset_wiring(problems: list) -> None:
             f'check; do not delete it')
 
 
+def function_body(src: str, name: str):
+    """Return a function's brace body from comment/literal-stripped Kotlin."""
+    code = strip_noncode(src)
+    match = re.search(r'\bfun\s+' + re.escape(name) + r'\s*\(', code)
+    if not match:
+        return None
+    start = code.find('{', match.end())
+    if start < 0:
+        return None
+    depth = 0
+    for index in range(start, len(code)):
+        char = code[index]
+        if char == '{':
+            depth += 1
+        elif char == '}':
+            depth -= 1
+            if depth == 0:
+                return code[start + 1:index]
+    return None
+
+
+def check_native_core_service_wiring(problems: list) -> None:
+    """关掉原生核心必须同时停服务、清队列，并拒绝服务自重启。
+
+    这几条都跨 Android 生命周期/主线程 Handler/WebView 桥线程，纯 JVM 单测碰不到
+    `ShellRuntime`（它一初始化就要 Android Looper）。因此这里钉的是接线：删掉停止
+    请求、队列清理或服务内守卫时，CI 必须直接失败，而不是等真机看到常驻通知复活。
+    """
+    sources = {}
+    for path in (SHELL_RUNTIME, KEEP_ALIVE_SERVICE):
+        if not os.path.exists(path):
+            problems.append(f'{path}: missing (native-core lifecycle wiring lives here)')
+            return
+        sources[path] = open(path, encoding='utf-8').read()
+
+    runtime = sources[SHELL_RUNTIME]
+    required_calls = {
+        'setNativeCoreEnabled': ('clearPendingNotificationUpdates()', 'stopKeepAliveService()'),
+        'clearPendingNotificationUpdates': (
+            'mainHandler.removeCallbacks(completionFlush)',
+            'pendingFlush?.let { mainHandler.removeCallbacks(it) }',
+            'notifier.clearAll()',
+        ),
+        'stopKeepAliveService': ('appContext.stopService(', 'serviceRunning = false'),
+    }
+    for name, calls in required_calls.items():
+        body = function_body(runtime, name)
+        if body is None:
+            problems.append(f'{SHELL_RUNTIME}: no `fun {name}(` - update this check, do not drop it')
+            continue
+        compact = re.sub(r'\s+', '', body)
+        for call in calls:
+            if re.sub(r'\s+', '', call) not in compact:
+                problems.append(
+                    f'{SHELL_RUNTIME}: `{name}` does not call {call} - closing native core '
+                    f'would leave the foreground service or queued notifications alive')
+
+    guards = {
+        'ensureServiceRunning': 'if(!prefs.nativeCore||serviceRunning)return',
+        'updateServiceNotification': 'if(!prefs.nativeCore||!serviceRunning)return',
+        'applyUpdate': 'if(!prefs.nativeCore)return',
+        'flushOngoing': 'if(!prefs.nativeCore)',
+        'onPageReloaded': 'if(!prefs.nativeCore)return',
+        'acceptNativeSessions': 'if(!prefs.nativeCore)return',
+    }
+    for name, guard in guards.items():
+        body = function_body(runtime, name)
+        if body is None:
+            problems.append(f'{SHELL_RUNTIME}: no `fun {name}(` - update this check, do not drop it')
+            continue
+        if re.sub(r'\s+', '', guard) not in re.sub(r'\s+', '', body):
+            problems.append(
+                f'{SHELL_RUNTIME}: `{name}` lacks native-core guard `{guard}` - a late '
+                f'callback can recreate a notification after the switch is off')
+
+    service_body = function_body(sources[KEEP_ALIVE_SERVICE], 'onStartCommand')
+    if service_body is None:
+        problems.append(f'{KEEP_ALIVE_SERVICE}: no `fun onStartCommand(` - update this check')
+    else:
+        compact = re.sub(r'\s+', '', service_body)
+        for snippet in ('if(!ShellRuntime.prefs().nativeCore)', 'stopSelf()', 'returnSTART_NOT_STICKY'):
+            if snippet not in compact:
+                problems.append(
+                    f'{KEEP_ALIVE_SERVICE}: `onStartCommand` lacks `{snippet}` - a sticky '
+                    f'restart can recreate the foreground notification while native core is off')
+
+
+def check_blob_save_wiring(problems: list) -> None:
+    """4.0「另存为」的页面 hook、JavaBridge 与系统选择器必须连成一条线。
+
+    这几处分别跨 document-start、WebView 桥线程和 Activity Result；JVM 单测
+    只能覆盖 URL/文件名策略，碰不到接线。任何一段被误删，页面仍会显示
+    「已开始下载」，但 WebView 永远生不出文件，因此这里直接钉住。
+    """
+    required = (MAIN_ACTIVITY, WEB_APP_BRIDGE, BLOB_SAVE_MANAGER, BLOB_SAVE_SCRIPT)
+    missing = [path for path in required if not os.path.exists(path)]
+    if missing:
+        problems.append('Blob 保存接线缺失：' + ', '.join(missing))
+        return
+    activity = open(MAIN_ACTIVITY, encoding='utf-8').read()
+    bridge = open(WEB_APP_BRIDGE, encoding='utf-8').read()
+    manager = open(BLOB_SAVE_MANAGER, encoding='utf-8').read()
+    script = open(BLOB_SAVE_SCRIPT, encoding='utf-8').read()
+
+    activity_calls = {
+        'onCreate': ('BlobSaveManager', 'restoreState'),
+        'configureWebView': ('setDownloadListener', 'BlobSavePolicy', 'begin'),
+        'ensureInjectionScript': ('readAsset',),
+        'setBridgeAttached': ('addJavascriptInterface', 'WebAppBridge', 'blobSaveManager'),
+        'onSaveInstanceState': ('blobSaveManager', 'saveState'),
+        'onDestroy': ('blobSaveManager', 'onDestroy'),
+    }
+    for name, calls in activity_calls.items():
+        body = function_body(activity, name)
+        if body is None:
+            problems.append(f'{MAIN_ACTIVITY}: no `fun {name}(` - Blob 保存接线检查失效')
+            continue
+        compact = re.sub(r'\s+', '', body)
+        for call in calls:
+            if re.sub(r'\s+', '', call) not in compact:
+                problems.append(
+                    f'{MAIN_ACTIVITY}: `{name}` 缺少 {call} - Blob 保存链路断开')
+
+    for snippet in (
+        'ActivityResultContracts.CreateDocument(',
+        'blobSaveManager?.onDocumentSelected(uri)',
+        'readAsset("blob-save.js")',
+        'WebAppBridge(prefs, blobSaveManager)',
+        'BlobSavePolicy.isAllowedUrl(url)',
+        'blobSaveManager?.begin(url, name, mimeType)',
+    ):
+        if snippet not in activity:
+            problems.append(f'{MAIN_ACTIVITY}: 缺少 Blob 保存接线 `{snippet}`')
+    blob_first = activity.find('readAsset("blob-save.js")')
+    protocol_next = activity.find('readAsset("zcode-protocol.js")')
+    if blob_first < 0 or protocol_next < 0 or blob_first >= protocol_next:
+        problems.append(
+            f'{MAIN_ACTIVITY}: blob-save.js 必须在 zcode-protocol.js 之前注入，'
+            '才能先于页面脚本安装 click 捕获器')
+
+    delegates = {
+        'beginBlobSave': 'begin',
+        'appendBlobChunk': 'append',
+        'finishBlobSave': 'finish',
+        'cancelBlobSave': 'cancel',
+    }
+    for bridge_name, manager_name in delegates.items():
+        pattern = (r'@JavascriptInterface\s+fun\s+' + re.escape(bridge_name) +
+                   r'\s*\([^)]*\)\s*(?::\s*\w+\s*)?' +
+                   r'(?:=\s*blobSaveManager\?\.' + re.escape(manager_name) +
+                   r'|\{\s*blobSaveManager\?\.' + re.escape(manager_name) + r')')
+        if not re.search(pattern, bridge):
+            problems.append(
+                f'{WEB_APP_BRIDGE}: `{bridge_name}` 未作为 JavaBridge 委托给 '
+                f'BlobSaveManager.{manager_name}')
+    for name in ('begin', 'append', 'finish', 'cancel', 'onDocumentSelected'):
+        if not re.search(r'\bfun\s+' + re.escape(name) + r'\s*\(', manager):
+            problems.append(f'{BLOB_SAVE_MANAGER}: 缺少 `fun {name}(`')
+    for snippet in (
+        "document.addEventListener('click'",
+        "typeof bridge.beginBlobSave !== 'function'",
+        'event.preventDefault()',
+        'event.stopImmediatePropagation()',
+    ):
+        if snippet not in script:
+            problems.append(f'{BLOB_SAVE_SCRIPT}: 缺少 Blob 点击接管片段 `{snippet}`')
+
+
 def main() -> int:
     files = sorted(glob.glob('app/src/**/*.kt', recursive=True))
     problems = []
@@ -149,6 +321,8 @@ def main() -> int:
                 problems.append(f'{f}: contains {marker}')
 
     check_injection_reset_wiring(problems)
+    check_native_core_service_wiring(problems)
+    check_blob_save_wiring(problems)
 
     print(f'kotlin files checked: {len(files)}')
     if problems:
@@ -157,7 +331,9 @@ def main() -> int:
             print('  -', p)
         return 1
     print('structure OK: balanced delimiters, package matches directory, no duplicates, '
-          'no merge markers, page-load callback resets injection readiness')
+          'no merge markers, page-load callback resets injection readiness, '
+          'native-core switch stops service and notification queues, '
+          'Blob save hook/bridge/picker wiring intact')
     return 0
 
 

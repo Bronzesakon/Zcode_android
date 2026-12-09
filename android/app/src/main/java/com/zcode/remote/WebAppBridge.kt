@@ -6,22 +6,45 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * The only bridge the page can call. Exposed as `window.ZCodeShell`.
+ * The bridge the page can call. Exposed as `window.ZCodeShell`.
  *
- * Kept to two methods on purpose: everything the injected script needs to tell
- * the shell arrives through [postMessage] as JSON, and the only thing it needs
- * to ask is [config]. Methods run on the WebView's JavaBridge thread, so
- * anything they touch must be thread-safe (see ShellRuntime and Diagnostics).
+ * Protocol/UI reports arrive through [postMessage] as JSON; [config] is the one
+ * synchronous query. The four Blob methods are the native half of 4.0's
+ * `platform.saveFile`: the page fetches its own object URL in bounded chunks,
+ * and [BlobSaveManager] writes the cache file before opening the system picker.
+ *
+ * Methods run on the WebView's JavaBridge thread, so anything they touch must
+ * be thread-safe (see ShellRuntime, Diagnostics and BlobSaveManager).
  *
  * Security note: `addJavascriptInterface` exposes these methods to whatever the
  * WebView has loaded, which is why the shell refuses to navigate anywhere
  * outside *.z.ai (see MainActivity.shouldOverrideUrlLoading).
  */
-class WebAppBridge(private val prefs: Prefs) {
+class WebAppBridge(
+    private val prefs: Prefs,
+    private val blobSaveManager: BlobSaveManager?,
+) {
 
     @JavascriptInterface
     fun postMessage(json: String) {
         ShellRuntime.onBridgeMessage(json)
+    }
+
+    @JavascriptInterface
+    fun beginBlobSave(url: String, suggestedName: String?, mimeType: String?): String =
+        blobSaveManager?.begin(url, suggestedName, mimeType).orEmpty()
+
+    @JavascriptInterface
+    fun appendBlobChunk(token: String, base64Chunk: String): Boolean =
+        blobSaveManager?.append(token, base64Chunk) == true
+
+    @JavascriptInterface
+    fun finishBlobSave(token: String): Boolean =
+        blobSaveManager?.finish(token) == true
+
+    @JavascriptInterface
+    fun cancelBlobSave(token: String) {
+        blobSaveManager?.cancel(token)
     }
 
     /**

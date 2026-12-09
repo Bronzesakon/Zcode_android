@@ -97,7 +97,13 @@ class ZcodeRemoteApp : Application() {
                 arrivalEpochs.remove(activity)?.let { ShellRuntime.cancelForegroundArrival(it) }
                 startedActivities = (startedActivities - 1).coerceAtLeast(0)
                 if (startedActivities == 0) {
-                    Diagnostics.info("应用进入后台，保活服务继续运行")
+                    Diagnostics.info(
+                        if (ShellRuntime.isServiceRunning()) {
+                            "应用进入后台，保活服务继续运行"
+                        } else {
+                            "应用进入后台，保活服务未运行"
+                        }
+                    )
                     ShellRuntime.onAppForegroundChanged(false)
                 }
             }

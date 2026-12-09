@@ -324,6 +324,8 @@ JS 测试 121/121。
 设置页新增开关「监听网页与后台承载」（`Prefs.nativeCore`，默认开）。
 **关** = 注入层不装 WebSocket hook（`config().passiveObserve` 一并返回 false）、
 原生不跑后台承载/10s 心跳泵/任务通知/流体云/会话库，KICKED 也不再干预；
+同时停止 `KeepAliveService` 前台服务、清空节流/完成观察窗队列并取消常驻通知；
+服务收到迟到的 start 或 `START_STICKY` 重建时也会立即退出；
 **保留**：状态栏取色（pagestate）、滚动条、对话页刷新按钮、版本闸门/URL 钉、页面日志汇。
 
 切换后自动重载页面（注入配置在文档 boot 时读一次）。两条诊断日志：
@@ -360,8 +362,18 @@ JS 测试 121/121。
       250ms 会让最坏情况贴穿预算；常态走 close 回调远快于超时，若实测常态 >100ms 再回调该值）。
 - [x] **系统下载器已接**（2026-11-04）：`setDownloadListener` → `DownloadManager`
       （带 WebView cookie + UA，公共 Downloads；API ≤28 退应用私有目录），文件名/清洗/mime
-      由纯逻辑 `core/DownloadPlan.kt` 决定（9 条单测）。剩余缺口：`MODE_SAVE`（网页请求"另存为"）
-      仍未实现；`blob:`/`data:` 下载无法交给系统下载器（只记日志，页面内生成的文件需后续做 JS 侧兜底）。
+      由纯逻辑 `core/DownloadPlan.kt` 决定。
+- [x] **4.0 Blob「另存为」已补**（2026-11-27）：document-start 捕获 `blob:` 下载点击，
+      页面分块 fetch → JavaBridge 写缓存 → `ACTION_CREATE_DOCUMENT` 落盘；上限 50 MiB，
+      http(s) 仍走原下载器。JS/Kotlin 离线检查与 release 构建通过，**真机端到端未验证**。
+      剩余缺口：`MODE_SAVE`（file input 保存）仍未实现；它与文件菜单的 Blob 链路不是同一入口。
+- [x] **4.0 file RPC 线格式审计**（2026-11-27）：3.17.1 与 4.0.0 的 ChannelClient
+      常量、header/args、值 tag、`rpc-frame` 分片/ack/identity 静态一致；3.17.1 已使用同一
+      `stat → readFileRange → stat` 保存链，旧桌面产物也有直接实现。**没有依据要求壳改协议**；
+      保持官方 `app_version` 版本路由，不做 RPC 转译。报告：`docs/file-rpc-4.0-compat-audit.md`。
+- [ ] **4.0「文件保存失败」弹窗根因待真机取证**：壳已补 Blob 落盘和文件 RPC 诊断。
+      若仍弹窗，按日志区分来源读取失败、二次 stat 变化和 Blob 同步异常；需同时记录桌面版本、
+      最终 bundle hash、实际 ChannelClient 请求/响应与错误码，不能只凭截图归因。
 - [ ] Kotlin 客户端的 3.17.1 适配**未实测**（Rust 侧旁证更硬）；token 移植后必须真机验证一次。
 - [ ] `docs/android/vendor`（含 miuix 约 22 MB）、`coloros`（88 MB）本地-only，换机器需手动拷贝；
       清单见 `docs/android/MANIFEST.md`。

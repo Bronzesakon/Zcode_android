@@ -108,6 +108,24 @@ class DownloadPlanTest {
     }
 
     @Test
+    fun `blob suggested names are sanitised and keep their extension`() {
+        assertEquals(
+            "_wcx-v348.apk",
+            DownloadPlan.suggestedFileName(
+                "../wcx-v348.apk", "application/vnd.android.package-archive",
+            ),
+        )
+        assertEquals(
+            "report_2026.pdf",
+            DownloadPlan.suggestedFileName("report/2026.pdf", "application/pdf"),
+        )
+        assertEquals(
+            "download.bin",
+            DownloadPlan.suggestedFileName("...", "application/octet-stream"),
+        )
+    }
+
+    @Test
     fun `plan carries a normalised mime type and never logs the url`() {
         val plan = DownloadPlan.of("https://h/a.BIN", null, "Application/Octet-Stream")!!
         assertEquals("application/octet-stream", plan.mimeType)

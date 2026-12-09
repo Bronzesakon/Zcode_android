@@ -88,7 +88,12 @@ object DownloadPlan {
     fun fileNameOf(url: String, contentDisposition: String?, mimeType: String?): String {
         val fromHeader = contentDisposition?.let { nameFromDisposition(it) }
         val fromUrl = urlPathTail(url)
-        val sanitised = sanitise(fromHeader ?: fromUrl)
+        return suggestedFileName(fromHeader ?: fromUrl, mimeType)
+    }
+
+    /** Blob 没有可提取文件名的 URL 路径，改用 anchor 的 `download` 属性。 */
+    fun suggestedFileName(name: String?, mimeType: String?): String {
+        val sanitised = sanitise(name.orEmpty())
         if (sanitised.isNotEmpty() && sanitised.contains('.')) return sanitised
         val base = sanitised.ifEmpty { FALLBACK_NAME }
         val extension = extensionFor(mimeType)

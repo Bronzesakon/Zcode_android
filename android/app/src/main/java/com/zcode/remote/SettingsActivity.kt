@@ -98,7 +98,8 @@ class SettingsActivity : AppCompatActivity() {
 
         binding.versionText.text = versionText()
 
-        // 原生核心总开关（用户 2026-11-05）：关 = 不监听页面、不跑后台承载、不发通知。
+        // 原生核心总开关（用户 2026-11-05）：关 = 不监听页面、不跑后台承载、不发通知，
+        // 同时停止前台保活服务，因此不会再显示常驻通知。
         // 注入层的 WebSocket hook 也要等页面重载后才撤（config 在文档 boot 时读一次），
         // setNativeCoreEnabled 里会主动 reload。
         val nativeCoreOn = ShellRuntime.prefs().nativeCore

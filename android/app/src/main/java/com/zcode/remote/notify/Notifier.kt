@@ -68,7 +68,7 @@ class Notifier(private val context: Context) {
     /** True when the user has not granted POST_NOTIFICATIONS (API 33+). */
     fun notificationsEnabled(): Boolean = manager.areNotificationsEnabled()
 
-    fun ensureChannels() {
+    fun ensureChannels(adoptOrphans: Boolean = true) {
         val running = NotificationChannel(
             CHANNEL_RUNNING,
             context.getString(R.string.channel_running_name),
@@ -104,7 +104,7 @@ class Notifier(private val context: Context) {
             setSound(null, null)
         }
         manager.createNotificationChannels(listOf(running, attention, completed, keepAlive))
-        adoptOrphanFinishedCards()
+        if (adoptOrphans) adoptOrphanFinishedCards()
     }
 
     /**
@@ -476,6 +476,8 @@ class Notifier(private val context: Context) {
     fun clearAll() {
         manager.cancelAll()
         finishedCards.clear()
+        lastPromotedIds = emptySet()
+        lastPromotedCount = -1
         Diagnostics.info("已清除全部通知")
     }
 
