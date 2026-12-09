@@ -62,3 +62,6 @@ captures/
 
 # 本机 MCP 配置（绝对路径，随机器变化）
 /.zcode/
+
+# 副 worktree（native-core 存档），由 git worktree 自己管理，不入库
+/.worktrees/
