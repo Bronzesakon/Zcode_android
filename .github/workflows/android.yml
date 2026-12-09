@@ -33,7 +33,13 @@ name: Build Android APK
 # tools/watch_ci.py reads them without gh or a token.
 on:
   push:
-    branches: [main]
+    # main        -> the light shell (WebView only, no native core). Publishes
+    #                the rolling android-pre pre-release.
+    # native-core -> this branch: the archived full shell (relay carrier + task
+    #                notifications). It builds so a regression is still caught,
+    #                but the `prerelease` job's `refs/heads/main` gate keeps it
+    #                from ever touching the android-pre download link.
+    branches: [main, native-core]
     tags: ['v*']
     # Only the paths that can change the APK. Documentation and the local-only
     # reference archives (docs/android/vendor, docs/android/coloros) are deliberately absent,
