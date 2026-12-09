@@ -21,8 +21,8 @@ WEB_APP_BRIDGE = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'rem
 BLOB_SAVE_MANAGER = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'BlobSaveManager.kt')
 BLOB_SAVE_SCRIPT = os.path.join('app', 'src', 'main', 'assets', 'blob-save.js')
 SHELL_RUNTIME = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'ShellRuntime.kt')
-KEEP_ALIVE_SERVICE = os.path.join('app', 'src', 'main', 'java', 'com', 'zcode', 'remote', 'KeepAliveService.kt')
 INJECTION_RESET_CALL = 'ShellRuntime.onPageStarted()'
+BRIDGE_NAME = 'ZCodeShell'
 
 
 def strip_noncode(src: str) -> str:
@@ -78,9 +78,8 @@ def check_injection_reset_wiring(problems: list) -> None:
     """The page-load callback must reset the injection-readiness flag.
 
     Why this is a check and not a comment: `injectedReady` answers "may I dispatch
-    JS into the page yet?" and gates three things - the settings readout, the
-    notification-tap locator, and the single diagnostic queue shared by both adb
-    doors (`ShellRuntime.dispatchJsDiag`; the foreground door delegates to it).
+    JS into the page yet?" and gates the single diagnostic queue
+    (`ShellRuntime.dispatchJsDiag`, which the foreground adb door delegates to).
     Its ONLY reset lives in `ShellRuntime.onPageStarted()`. When that reset had no
     caller the flag latched true forever after the first load: the settings page
     reported "ready" for a document that had no injection, and commands sent during a
@@ -139,70 +138,86 @@ def function_body(src: str, name: str):
     return None
 
 
-def check_native_core_service_wiring(problems: list) -> None:
-    """关掉原生核心必须同时停服务、清队列，并拒绝服务自重启。
+def check_shell_wiring(problems: list) -> None:
+    """壳必须保留的接线：document-start 注入、桥挂载、诊断指令入口。
 
-    这几条都跨 Android 生命周期/主线程 Handler/WebView 桥线程，纯 JVM 单测碰不到
-    `ShellRuntime`（它一初始化就要 Android Looper）。因此这里钉的是接线：删掉停止
-    请求、队列清理或服务内守卫时，CI 必须直接失败，而不是等真机看到常驻通知复活。
+    后端原生核心（承载 / 通知 / 前台保活 / 交接）已整体删除，原先钉「关掉原生核心要停服务、
+    清通知队列」的断言随之作废——现在钉的是**壳仍然需要**的那几条：任何一条被误删，页面
+    要么拿不到注入层，要么 `post()` 静默丢帧，要么 adb 诊断指令发不出去。
     """
-    sources = {}
-    for path in (SHELL_RUNTIME, KEEP_ALIVE_SERVICE):
+    for path in (SHELL_RUNTIME, MAIN_ACTIVITY, WEB_APP_BRIDGE):
         if not os.path.exists(path):
-            problems.append(f'{path}: missing (native-core lifecycle wiring lives here)')
+            problems.append(f'{path}: missing (shell wiring lives here)')
             return
-        sources[path] = open(path, encoding='utf-8').read()
 
-    runtime = sources[SHELL_RUNTIME]
-    required_calls = {
-        'setNativeCoreEnabled': ('clearPendingNotificationUpdates()', 'stopKeepAliveService()'),
-        'clearPendingNotificationUpdates': (
-            'mainHandler.removeCallbacks(completionFlush)',
-            'pendingFlush?.let { mainHandler.removeCallbacks(it) }',
-            'notifier.clearAll()',
-        ),
-        'stopKeepAliveService': ('appContext.stopService(', 'serviceRunning = false'),
-    }
-    for name, calls in required_calls.items():
-        body = function_body(runtime, name)
-        if body is None:
-            problems.append(f'{SHELL_RUNTIME}: no `fun {name}(` - update this check, do not drop it')
-            continue
-        compact = re.sub(r'\s+', '', body)
-        for call in calls:
-            if re.sub(r'\s+', '', call) not in compact:
-                problems.append(
-                    f'{SHELL_RUNTIME}: `{name}` does not call {call} - closing native core '
-                    f'would leave the foreground service or queued notifications alive')
+    runtime = open(SHELL_RUNTIME, encoding='utf-8').read()
+    activity = open(MAIN_ACTIVITY, encoding='utf-8').read()
+    bridge = open(WEB_APP_BRIDGE, encoding='utf-8').read()
 
-    guards = {
-        'ensureServiceRunning': 'if(!prefs.nativeCore||serviceRunning)return',
-        'updateServiceNotification': 'if(!prefs.nativeCore||!serviceRunning)return',
-        'applyUpdate': 'if(!prefs.nativeCore)return',
-        'flushOngoing': 'if(!prefs.nativeCore)',
-        'onPageReloaded': 'if(!prefs.nativeCore)return',
-        'acceptNativeSessions': 'if(!prefs.nativeCore)return',
-    }
-    for name, guard in guards.items():
-        body = function_body(runtime, name)
-        if body is None:
-            problems.append(f'{SHELL_RUNTIME}: no `fun {name}(` - update this check, do not drop it')
-            continue
-        if re.sub(r'\s+', '', guard) not in re.sub(r'\s+', '', body):
-            problems.append(
-                f'{SHELL_RUNTIME}: `{name}` lacks native-core guard `{guard}` - a late '
-                f'callback can recreate a notification after the switch is off')
-
-    service_body = function_body(sources[KEEP_ALIVE_SERVICE], 'onStartCommand')
-    if service_body is None:
-        problems.append(f'{KEEP_ALIVE_SERVICE}: no `fun onStartCommand(` - update this check')
+    # 1) document-start 注入：主道必须在页面任何脚本之前装上。
+    install_body = function_body(activity, 'installInjection')
+    if install_body is None:
+        problems.append(f'{MAIN_ACTIVITY}: no `fun installInjection(` - update this check, do not drop it')
     else:
-        compact = re.sub(r'\s+', '', service_body)
-        for snippet in ('if(!ShellRuntime.prefs().nativeCore)', 'stopSelf()', 'returnSTART_NOT_STICKY'):
-            if snippet not in compact:
+        compact = re.sub(r'\s+', '', install_body)
+        for snippet in (
+            'WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)',
+            'WebViewCompat.addDocumentStartJavaScript(',
+            'ensureInjectionScript()',
+        ):
+            if re.sub(r'\s+', '', snippet) not in compact:
                 problems.append(
-                    f'{KEEP_ALIVE_SERVICE}: `onStartCommand` lacks `{snippet}` - a sticky '
-                    f'restart can recreate the foreground notification while native core is off')
+                    f'{MAIN_ACTIVITY}: `installInjection` 缺少 {snippet} - document-start 注入会失效')
+
+    # 2) 桥挂载：只有远程页拿得到 ZCodeShell，且必须在 loadUrl 之前挂。
+    attach_body = function_body(activity, 'setBridgeAttached')
+    if attach_body is None:
+        problems.append(f'{MAIN_ACTIVITY}: no `fun setBridgeAttached(` - update this check, do not drop it')
+    else:
+        compact = re.sub(r'\s+', '', attach_body)
+        for snippet in ('addJavascriptInterface(', 'WebAppBridge(', 'BRIDGE_NAME',
+                        'removeJavascriptInterface(BRIDGE_NAME)'):
+            if re.sub(r'\s+', '', snippet) not in compact:
+                problems.append(
+                    f'{MAIN_ACTIVITY}: `setBridgeAttached` 缺少 {snippet} - 页面桥会挂不上或摘不掉')
+
+    # 3) 诊断指令：唯一入口 `window.__zcodeShellDiag`，带就绪重试。
+    #    注意 `function_body` 会把字符串字面量剥掉，所以 JS 入口那句只能对原始源码查。
+    diag_body = function_body(runtime, 'dispatchJsDiag')
+    if diag_body is None:
+        problems.append(f'{SHELL_RUNTIME}: no `fun dispatchJsDiag(` - update this check, do not drop it')
+    else:
+        compact = re.sub(r'\s+', '', diag_body)
+        for snippet in ('isInjectedReady()', 'DIAG_RETRY_MS', 'DIAG_MAX_ATTEMPTS',
+                        'mainHandler.postDelayed'):
+            if re.sub(r'\s+', '', snippet) not in compact:
+                problems.append(
+                    f'{SHELL_RUNTIME}: `dispatchJsDiag` 缺少 {snippet} - adb 诊断指令会丢或没有重试')
+    for snippet in ('window.__zcodeShellDiag', 'JSONObject.quote(cmd)'):
+        if snippet not in runtime:
+            problems.append(
+                f'{SHELL_RUNTIME}: 缺少 `{snippet}` - 注入层诊断入口会断')
+
+    # 4) 就绪位的清除点仍然必须在 ShellRuntime.onPageStarted 里。
+    started_body = function_body(runtime, 'onPageStarted')
+    if started_body is None:
+        problems.append(f'{SHELL_RUNTIME}: no `fun onPageStarted(` - update this check, do not drop it')
+    elif 'injectionReadiness.reset()' not in re.sub(r'\s+', '', started_body):
+        problems.append(
+            f'{SHELL_RUNTIME}: `onPageStarted` 不再调用 injectionReadiness.reset() - '
+            '就绪位会跨页面加载一直留着')
+
+    # 5) 桥契约：`config()` 已随原生核心删除，不允许复活（注入层不再读任何原生配置）。
+    if re.search(r'fun\s+config\s*\(', bridge):
+        problems.append(
+            f'{WEB_APP_BRIDGE}: `config()` 已按契约删除，不要重新加回来')
+
+    # 6) 壳里不允许再出现后端原生核心的残留接线。
+    for path, src in ((SHELL_RUNTIME, runtime), (MAIN_ACTIVITY, activity), (WEB_APP_BRIDGE, bridge)):
+        for banned in ('KeepAliveService', 'startForegroundService', 'TaskStore', 'Notifier',
+                       'NativeRelayClient', 'HandoffCoverState'):
+            if banned in src:
+                problems.append(f'{path}: 仍引用已删除的原生核心符号 {banned}')
 
 
 def check_blob_save_wiring(problems: list) -> None:
@@ -245,18 +260,22 @@ def check_blob_save_wiring(problems: list) -> None:
         'ActivityResultContracts.CreateDocument(',
         'blobSaveManager?.onDocumentSelected(uri)',
         'readAsset("blob-save.js")',
-        'WebAppBridge(prefs, blobSaveManager)',
+        'readAsset("inject.js")',
+        'WebAppBridge(blobSaveManager)',
         'BlobSavePolicy.isAllowedUrl(url)',
         'blobSaveManager?.begin(url, name, mimeType)',
     ):
         if snippet not in activity:
             problems.append(f'{MAIN_ACTIVITY}: 缺少 Blob 保存接线 `{snippet}`')
     blob_first = activity.find('readAsset("blob-save.js")')
-    protocol_next = activity.find('readAsset("zcode-protocol.js")')
-    if blob_first < 0 or protocol_next < 0 or blob_first >= protocol_next:
+    inject_next = activity.find('readAsset("inject.js")')
+    if blob_first < 0 or inject_next < 0 or blob_first >= inject_next:
         problems.append(
-            f'{MAIN_ACTIVITY}: blob-save.js 必须在 zcode-protocol.js 之前注入，'
+            f'{MAIN_ACTIVITY}: blob-save.js 必须在 inject.js 之前注入，'
             '才能先于页面脚本安装 click 捕获器')
+    if 'zcode-protocol.js' in activity:
+        problems.append(
+            f'{MAIN_ACTIVITY}: 仍读取 zcode-protocol.js - 协议层已随原生核心删除')
 
     delegates = {
         'beginBlobSave': 'begin',
@@ -321,7 +340,7 @@ def main() -> int:
                 problems.append(f'{f}: contains {marker}')
 
     check_injection_reset_wiring(problems)
-    check_native_core_service_wiring(problems)
+    check_shell_wiring(problems)
     check_blob_save_wiring(problems)
 
     print(f'kotlin files checked: {len(files)}')
@@ -332,7 +351,7 @@ def main() -> int:
         return 1
     print('structure OK: balanced delimiters, package matches directory, no duplicates, '
           'no merge markers, page-load callback resets injection readiness, '
-          'native-core switch stops service and notification queues, '
+          'document-start injection and page bridge stay wired, '
           'Blob save hook/bridge/picker wiring intact')
     return 0
 

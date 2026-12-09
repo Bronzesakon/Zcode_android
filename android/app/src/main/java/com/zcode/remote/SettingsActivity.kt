@@ -5,13 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.PowerManager
-import android.provider.Settings
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -31,11 +26,13 @@ import com.zcode.remote.databinding.ActivitySettingsBinding
  * Settings, and — more importantly — the only window into what the injected
  * script is doing on a real device.
  *
- * The migration doc notes that the shell cannot be built locally, so every
- * runtime question has to be answered from the phone itself. Two things here
- * serve that: the survival readout (inbound-frame counters, refreshed once per
- * second while the screen is open) and the log export, because the file survives
- * the process and can be shared without a computer.
+ * The shell cannot be built or debugged on a development machine, so every runtime
+ * question has to be answered from the phone itself: hence the diagnostics viewer
+ * and the log export, because the file survives the process and can be shared
+ * without a computer.
+ *
+ * 后端原生核心已删除，所以这里**没有**通知权限、清空通知、原生核心开关、电池白名单与
+ * 存活读数；剩下的只有：当前链接、重载网页、诊断日志查看/分享/清空、版本号。
  *
  * The screen is laid out in the MiuiX design language (see
  * res/values/miuix_styles.xml for the metric and colour sourcing): a small top
@@ -46,8 +43,6 @@ import com.zcode.remote.databinding.ActivitySettingsBinding
 class SettingsActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivitySettingsBinding
-    private val handler = Handler(Looper.getMainLooper())
-    private var refresh: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableThemeEdgeToEdge()
@@ -76,18 +71,11 @@ class SettingsActivity : AppCompatActivity() {
             startActivity(Intent(this, MainActivity::class.java).setAction(ACTION_CHANGE_URL))
             finish()
         }
+
         binding.rowReloadWeb.setOnClickListener {
             startActivity(Intent(this, MainActivity::class.java).setAction(MainActivity.ACTION_RELOAD))
             finish()
         }
-
-        binding.rowNotificationPermission.setOnClickListener { openNotificationSettings() }
-        binding.rowClearNotifications.setOnClickListener {
-            ShellRuntime.notifier().clearAll()
-            toast(getString(R.string.notifications_cleared))
-        }
-
-        binding.rowBattery.setOnClickListener { requestBatteryExemption() }
 
         binding.rowDiagnostics.setOnClickListener { showDiagnostics() }
         binding.rowShareLog.setOnClickListener { shareLog() }
@@ -97,76 +85,6 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         binding.versionText.text = versionText()
-
-        // 原生核心总开关（用户 2026-11-05）：关 = 不监听页面、不跑后台承载、不发通知，
-        // 同时停止前台保活服务，因此不会再显示常驻通知。
-        // 注入层的 WebSocket hook 也要等页面重载后才撤（config 在文档 boot 时读一次），
-        // setNativeCoreEnabled 里会主动 reload。
-        val nativeCoreOn = ShellRuntime.prefs().nativeCore
-        binding.switchNativeCore.isChecked = nativeCoreOn
-        updateNativeCoreSummary(nativeCoreOn)
-        binding.switchNativeCore.setOnCheckedChangeListener { _, checked ->
-            ShellRuntime.setNativeCoreEnabled(checked)
-            updateNativeCoreSummary(checked)
-        }
-        binding.rowNativeCore.setOnClickListener {
-            binding.switchNativeCore.isChecked = !binding.switchNativeCore.isChecked
-        }
-    }
-
-    private fun updateNativeCoreSummary(enabled: Boolean) {
-        binding.nativeCoreSummary.text = getString(
-            if (enabled) R.string.settings_native_core_on else R.string.settings_native_core_off
-        )
-    }
-
-    override fun onResume() {
-        super.onResume()
-        updatePermissionState()
-        updateBatteryState()
-        // Fresh counters matter most right after returning from the background.
-        evaluate("window.__zcodeShellReportLiveness && window.__zcodeShellReportLiveness();")
-        startRefreshLoop()
-    }
-
-    override fun onPause() {
-        stopRefreshLoop()
-        super.onPause()
-    }
-
-    private fun startRefreshLoop() {
-        stopRefreshLoop()
-        val runnable = object : Runnable {
-            override fun run() {
-                binding.survivalText.text = ShellRuntime.livenessSummary()
-                handler.postDelayed(this, 1000)
-            }
-        }
-        refresh = runnable
-        handler.post(runnable)
-    }
-
-    private fun stopRefreshLoop() {
-        refresh?.let { handler.removeCallbacks(it) }
-        refresh = null
-    }
-
-    // ------------------------------------------------------------- state rows
-
-    private fun updatePermissionState() {
-        val enabled = ShellRuntime.notifier().notificationsEnabled()
-        binding.notificationPermissionState.text = getString(
-            if (enabled) R.string.settings_notification_permission_ok
-            else R.string.settings_notification_permission_denied
-        )
-    }
-
-    private fun updateBatteryState() {
-        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val exempt = power?.isIgnoringBatteryOptimizations(packageName) == true
-        binding.batteryState.text = getString(
-            if (exempt) R.string.settings_battery_exempt else R.string.settings_battery_not_exempt
-        )
     }
 
     private fun versionText(): String {
@@ -181,44 +99,9 @@ class SettingsActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- actions
 
-    private fun openNotificationSettings() {
-        // minSdk = 26（= O）⇒ `ACTION_APP_NOTIFICATION_SETTINGS` 恒可用（API 26 起），
-        // 曾经那条 `ACTION_APPLICATION_DETAILS_SETTINGS` 兜底分支永远走不到，已删。
-        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            Diagnostics.log("warn", "打开通知设置失败: ${e.message}")
-        }
-    }
-
-    private fun requestBatteryExemption() {
-        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (power?.isIgnoringBatteryOptimizations(packageName) == true) {
-            toast(getString(R.string.settings_battery_exempt))
-            return
-        }
-        try {
-            @Suppress("BatteryLife")
-            startActivity(
-                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                    .setData(Uri.fromParts("package", packageName, null))
-            )
-        } catch (e: Exception) {
-            // Some ROMs have no such activity; fall back to the list.
-            Diagnostics.log("warn", "申请电池优化白名单失败，改为打开设置列表: ${e.message}")
-            try {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            } catch (inner: Exception) {
-                toast(getString(R.string.error_no_battery_settings))
-            }
-        }
-    }
-
     /**
-     * The diagnostics viewer: live buffer, survival readout, and the copy/share
-     * actions that make a log pullable without a computer.
+     * The diagnostics viewer: live buffer plus the copy/share actions that make a
+     * log pullable without a computer.
      */
     private fun showDiagnostics() {
         val container = ScrollView(this)
@@ -243,15 +126,9 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun buildDiagnosticsText(): String {
         val builder = StringBuilder()
-        builder.append("【后台存活检查】\n")
-        builder.append(ShellRuntime.livenessSummary()).append("\n")
-        builder.append("保留服务：")
-            .append(if (ShellRuntime.isServiceRunning()) "运行中" else "未运行")
-            .append("\n")
         builder.append("注入脚本：")
             .append(if (ShellRuntime.isInjectedReady()) "已就绪" else "未就绪")
             .append("\n")
-        builder.append("工作区：").append(ShellRuntime.store.workspaceCount()).append(" 个\n")
         ShellLog.currentFile()?.let { file ->
             builder.append("日志文件：").append(file.absolutePath)
                 .append(" (").append(file.length() / 1024).append(" KB)\n")
@@ -287,9 +164,6 @@ class SettingsActivity : AppCompatActivity() {
             copyToClipboard(ShellLog.exportText(this))
         }
     }
-
-    /** Settings never owns the WebView; the runtime forwards to whomever does. */
-    private fun evaluate(script: String) = ShellRuntime.evaluateJs(script)
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()

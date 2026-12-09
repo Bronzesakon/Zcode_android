@@ -1,28 +1,16 @@
 package com.zcode.remote
 
-import android.app.Activity
 import android.app.Application
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.os.Bundle
-import android.os.Build
-import androidx.annotation.RequiresApi
-import androidx.core.content.ContextCompat
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.color.DynamicColorsOptions
 import com.zcode.remote.core.Diagnostics
 import com.zcode.remote.core.ShellLog
-import java.util.IdentityHashMap
 
 /**
- * Process entry point: brings up the log file (with its crash handler) and feeds
- * app foreground transitions to [ShellRuntime], which is what turns "was the
- * connection still alive while I was in another app?" into a measurable result.
+ * 进程入口：起日志文件（含崩溃处理器），并套上 Material 3 动态配色。
  *
- * Foreground state is tracked at the Application level rather than per Activity
- * so it stays correct if the app ever grows a second screen.
+ * 后端原生核心已删除，所以这里**不再**有熄屏/亮屏广播接收器，也**不再**有
+ * ActivityLifecycleCallbacks：壳没有后台承载、没有通知、没有交接可驱动。
  */
 class ZcodeRemoteApp : Application() {
 
@@ -48,78 +36,7 @@ class ZcodeRemoteApp : Application() {
                 .build(),
         )
         ShellLog.init(this)
-        ShellRuntime.init(this)
         Diagnostics.info("ZCode 远程启动")
-
-        // 熄屏/亮屏直接驱动同一交接入口，不再等 5s 巡检才发现状态变化。
-        ContextCompat.registerReceiver(
-            this,
-            object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) {
-                    ShellRuntime.onUserPresenceChanged()
-                }
-            },
-            IntentFilter().apply {
-                addAction(Intent.ACTION_SCREEN_OFF)
-                addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_USER_PRESENT)
-            },
-            ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
-
-        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            private var startedActivities = 0
-            private val arrivalEpochs = IdentityHashMap<Activity, Long>()
-
-            @RequiresApi(Build.VERSION_CODES.Q)
-            override fun onActivityPreStarted(activity: Activity) {
-                if (startedActivities == 0) {
-                    ShellRuntime.prepareForegroundArrival("${activity.javaClass.simpleName}.preStarted")
-                        ?.let { arrivalEpochs[activity] = it }
-                }
-            }
-
-            @RequiresApi(Build.VERSION_CODES.Q)
-            override fun onActivityPreResumed(activity: Activity) {
-                ShellRuntime.prepareForegroundArrival("${activity.javaClass.simpleName}.preResumed")
-                    ?.let { arrivalEpochs[activity] = it }
-            }
-
-            override fun onActivityStarted(activity: Activity) {
-                arrivalEpochs.remove(activity)
-                startedActivities += 1
-                if (startedActivities == 1) {
-                    ShellRuntime.onAppForegroundChanged(true)
-                }
-            }
-
-            override fun onActivityStopped(activity: Activity) {
-                arrivalEpochs.remove(activity)?.let { ShellRuntime.cancelForegroundArrival(it) }
-                startedActivities = (startedActivities - 1).coerceAtLeast(0)
-                if (startedActivities == 0) {
-                    Diagnostics.info(
-                        if (ShellRuntime.isServiceRunning()) {
-                            "应用进入后台，保活服务继续运行"
-                        } else {
-                            "应用进入后台，保活服务未运行"
-                        }
-                    )
-                    ShellRuntime.onAppForegroundChanged(false)
-                }
-            }
-
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-            override fun onActivityResumed(activity: Activity) {
-                arrivalEpochs.remove(activity)
-                // 仅 paused 的返回没有 onStart，resume 仍需结束“正在返回”阶段。
-                ShellRuntime.confirmForegroundArrival()
-            }
-            override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) {
-                arrivalEpochs.remove(activity)?.let { ShellRuntime.cancelForegroundArrival(it) }
-            }
-        })
     }
 
     override fun onTerminate() {

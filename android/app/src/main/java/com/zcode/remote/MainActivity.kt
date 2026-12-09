@@ -1,19 +1,15 @@
 package com.zcode.remote
 
-import android.Manifest
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.View
@@ -24,7 +20,6 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -36,14 +31,12 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.zcode.remote.core.BlobSavePolicy
-import com.zcode.remote.core.DesktopVersion
 import com.zcode.remote.core.Diagnostics
 import com.zcode.remote.core.DownloadPlan
 import com.zcode.remote.core.PageBarColor
@@ -58,17 +51,16 @@ import com.zcode.remote.databinding.ActivityMainBinding
 
 /**
  * The shell: a WebView on the real remote page, plus the native pieces the page
- * cannot provide (notifications, background survival, QR onboarding).
+ * cannot provide (QR onboarding, file upload/download, Blob save, status-bar fit).
  *
  * Three things in here are load-bearing and easy to break by "cleaning up":
  *
  *  1. The document-start script must be installed BEFORE loadUrl, and must not
  *     be re-installed for the same URL.
  *  2. `webView.onPause()` must never be called. It suspends the WebView's
- *     timers, which stops the page's relay heartbeat — the opposite of what a
- *     background-survival shell wants.
- *  3. Back does not finish the Activity: it backgrounds the task, so the
- *     connection survives the way it does in the HarmonyOS build.
+ *     timers, which stops the page's own relay heartbeat.
+ *  3. Back does not finish the Activity: it backgrounds the task, so the page
+ *     survives the way it does in the HarmonyOS build.
  *
  * There is no app bar. The page starts directly under the status bar, and the
  * strip above it is painted with the page's own top-surface colour, which the
@@ -104,14 +96,6 @@ class MainActivity : AppCompatActivity() {
      */
     private var injectionScript: String? = null
     private var injectionRegistered = false
-    private var foregroundArrivalEpoch: Long? = null
-    private var handoffCoverVisible = false
-
-    /** Set when a notification tap asked us to locate a task. */
-    private var pendingLocate: Pair<String, String>? = null
-
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var locateAttempts = 0
 
     /**
      * Console lines captured from the page for this load. The page is a chatty
@@ -160,11 +144,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val notificationPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            Diagnostics.info(if (granted) "通知权限已授予" else "通知权限被拒绝")
-        }
-
     /**
      * The `<input type="file">` callback currently waiting for a pick. It lives
      * here rather than in the dialog because the result arrives after the dialog
@@ -205,9 +184,6 @@ class MainActivity : AppCompatActivity() {
         enableThemeEdgeToEdge()
         super.onCreate(savedInstanceState)
         ShellRuntime.init(this)
-        foregroundArrivalEpoch = ShellRuntime.prepareForegroundArrival(
-            "MainActivity.onCreate", reloadExistingPage = false,
-        )
         prefs = ShellRuntime.prefs()
 
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -239,13 +215,8 @@ class MainActivity : AppCompatActivity() {
         // （configureWebView 已跑过，webView 就绪。）
         ShellRuntime.setJsEvaluator { script -> webView.evaluateJavascript(script, null) }
         ShellRuntime.setPageReloader {
-            // 通知定位已安排带目标的重载时复用它，避免一次交还闪两次。
-            if (presetLocatePending) {
-                Diagnostics.info("快速交接：复用通知定位已安排的重载")
-            } else {
-                ShellRuntime.onPageStarted()
-                webView.reload()
-            }
+            ShellRuntime.onPageStarted()
+            webView.reload()
         }
         // The intent may already have decided what the screen should be — asking
         // for a new link must not be undone by the automatic load right below.
@@ -254,23 +225,6 @@ class MainActivity : AppCompatActivity() {
         // loadUrl 的新文档至少还要一个主循环轮次才 boot，届时这里早已注册完。
         ShellRuntime.setPageStateListener { state, theme ->
             onPageStateReported(state, theme)
-        }
-        ShellRuntime.setHandoffCoverListener { visible ->
-            handoffCoverVisible = visible
-            binding.handoffCover.visibility = if (visible) View.VISIBLE else View.GONE
-            webView.importantForAccessibility = if (visible) {
-                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            } else {
-                View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-            }
-            applyStatusBarSurface()
-        }
-        ShellRuntime.setHandoffPresentationListener { document, ticket ->
-            webView.postVisualStateCallback(ticket, object : WebView.VisualStateCallback() {
-                override fun onComplete(requestId: Long) {
-                    ShellRuntime.onHandoffPagePresented(document, requestId)
-                }
-            })
         }
 
         if (!intentHandled) {
@@ -387,20 +341,14 @@ class MainActivity : AppCompatActivity() {
                 // 兜底：服务端重定向未必经过 shouldOverrideUrlLoading，
                 // 这里按落地的文档再对齐一次桥的挂载状态。
                 setBridgeAttached(RemoteUrl.isAllowed(Uri.parse(url)))
-                ShellRuntime.onHandoffPageStarted()
                 // D5：登录/授权面没有注入层 ⇒ 状态名与色值只能在这里按 URL 先给，
                 // 否则整条登录链路都停在 boot 色上（`pageTheme` 恒 null，深色下还会
                 // 因 D8 那个 bug 变成"深图标压深底"）。页面回推（远程页）时照常纠正。
                 onPageStartedSurface(Uri.parse(url))
-                // D7：离开远程页（登录/回调/其它落地页）⇒ 原生侧全清——死凭证会被
-                // 退后台的承载拨号复用，旧的运行态/通知会一直挂着直到下一次 ready。
-                if (!RemoteUrl.isAllowed(Uri.parse(url))) {
-                    ShellRuntime.onLeftRemotePage("页面离开远程页")
-                }
                 // 与上面那条 boot 底色同理：上一份文档的注入层已随文档一起销毁，
-                // 「已就绪」标记（含注入状态行的去重记忆）必须同时归零。
+                // 「已就绪」标记必须同时归零。
                 // 这是该标记**唯一**的复位点——此前零调用者，于是一旦置真就永不回落：
-                // 重载后设置页误报「已就绪」，而据此放行的两个重试闸门——tryLocate 与
+                // 重载后设置页误报「已就绪」，而据此放行的重试闸门——
                 // ShellRuntime.dispatchJsDiag（诊断指令唯一的队列）——会把指令发进
                 // 注入层还没 boot 的新文档，`window.__zcodeShell*` 尚不存在，静默丢弃。
                 // 复位**必须在下面补注之前**：新文档的 ready 由注入层跑完后异步重报
@@ -414,20 +362,9 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageCommitVisible(view: WebView, url: String) {
                 super.onPageCommitVisible(view, url)
-                // Re-read after navigation commits; old-document reports cannot uncover it.
-                if (handoffCoverVisible) view.evaluateJavascript(
-                    "window.__zcodeShellReportPageState && window.__zcodeShellReportPageState();", null,
-                )
                 // 登录面之间的 SPA 跳转不会再触发 onPageStarted（审查 Kotlin P2-4）：
                 // 首帧可见时按落地 URL 再对一次状态栏档位（幂等；远程页随后被页面回推纠正）。
                 onPageStartedSurface(Uri.parse(url))
-            }
-
-            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                super.onReceivedHttpError(view, request, response)
-                if (request.isForMainFrame) {
-                    ShellRuntime.dismissHandoffCover("HTTP ${response.statusCode}，显示网页错误")
-                }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
@@ -458,10 +395,6 @@ class MainActivity : AppCompatActivity() {
                 hideError()
                 // 稳定注入第三道：加载完成再兜一次（幂等）。
                 injectStable(view, url)
-                maybeRequestNotificationPermission()
-                // 预设期间让路：那条路的延迟兜底调用（`presetUsed = true`）才是该跑的那次，
-                // 这里抢先跑只会对着"还没打开任务的页面"点空、并打出假警报（见 presetLocatePending）。
-                if (!presetLocatePending) tryLocate()
             }
 
             override fun onReceivedError(
@@ -480,8 +413,7 @@ class MainActivity : AppCompatActivity() {
              * 渲染进程死亡（OOM / 崩溃）：返回 true **阻止系统杀掉整个应用**，然后换一个
              * 新 WebView 把原 URL 重新装上——旧实例连同它的渲染器一起不可再用。
              *
-             * 不落冷启动、不闪失败页：先盖 logo 罩（与接管同款），新文档首个 logo/页面帧
-             * 画出才撤（见 ShellRuntime.onHandoffPagePresented）。
+             * 不落冷启动、不闪失败页：重建后按原 URL 直接重新加载。
              */
             override fun onRenderProcessGone(
                 view: WebView,
@@ -631,18 +563,14 @@ class MainActivity : AppCompatActivity() {
      * 渲染器死了之后换一个新的 WebView。
      *
      * 旧实例**必须销毁**（它的渲染器进程已经不在，继续用只会一直空白），新实例插回
-     * 根布局的第 0 层（WebView 在最底下，罩/面板仍在上面），然后把 document-start
-     * 注入与桥重新装上、按原 URL 加载。`history.state` 的钉法走同一条 document-start
-     * 路径（`config().restoreChat`），relay 的 `mobileViewState` 由承载在后台补发。
+     * 根布局的第 0 层（WebView 在最底下，面板仍在上面），然后把 document-start
+     * 注入与桥重新装上、按原 URL 加载。
      */
     private fun rebuildWebViewAfterRendererGone(dead: WebView) {
         val candidate = dead.url?.takeIf { it.isNotEmpty() } ?: prefs.remoteUrl
         // 只恢复远程页：about:blank / chrome-error:// / 一次性 OAuth 回调（带 code，
         // 重放会得到授权失败页）都不能原样重放。校验不过就回扫码页（审查 P1-4）。
         val url = candidate?.takeIf { RemoteUrl.isAllowed(Uri.parse(it)) }
-        if (url != null) {
-            ShellRuntime.coverForRendererGone("渲染进程终止")
-        }
         detachAndDestroy(dead)
         // webView 字段必须指向**活**实例：接入页的扫码/粘贴/手动入口与后续任何
         // evaluateJavascript 都打在它上；留着死实例 = 壳卡死在接入页（审查2 P1-1）。
@@ -655,7 +583,7 @@ class MainActivity : AppCompatActivity() {
         setBridgeAttached(RemoteUrl.isAllowed(Uri.parse(url)))
         applyStatusBarSurface()
         Diagnostics.info("重建完成，重新加载: ${RemoteUrl.toDisplayString(url)}")
-        webView.loadUrl(DesktopVersion.withAppVersion(url))
+        webView.loadUrl(url)
     }
 
     /** 造一个全新 WebView 并接好全部宿主配置（配置/注入注册/下载器），塞回根布局第 0 层。 */
@@ -702,10 +630,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun ensureInjectionScript(): String? {
         injectionScript?.let { return it }
-        val body = (readAsset("blob-save.js") ?: "") + "\n" +
-            (readAsset("zcode-protocol.js") ?: "") + "\n" + (readAsset("inject.js") ?: "")
+        val body = (readAsset("blob-save.js") ?: "") + "\n" + (readAsset("inject.js") ?: "")
         if (body.isBlank()) return null
-        // 补注已安装文档时连协议工厂也跳过，避免重复创建编码器与 CRC 表。
         // 路径闸：document-start 的规则覆盖整个 *.z.ai，而登录授权页（chat.z.ai）
         // 和回调页（zcode.z.ai/web-remote/callback）现在也留在本 WebView 里。
         // 注入层只服务远程控制页，其它路径直接退出，不装观察器、不碰 DOM。
@@ -719,7 +645,7 @@ class MainActivity : AppCompatActivity() {
         if (injectionRegistered) return
         val script = ensureInjectionScript()
         if (script == null) {
-            Diagnostics.log("error", "注入脚本缺失，通知功能将不可用")
+            Diagnostics.log("error", "注入脚本缺失，界面贴合与 Blob 保存将不可用")
             return
         }
         val webView = this.webView
@@ -740,7 +666,7 @@ class MainActivity : AppCompatActivity() {
         if (attached == bridgeAttached) return
         if (attached) {
             webView.addJavascriptInterface(
-                WebAppBridge(prefs, blobSaveManager), BRIDGE_NAME,
+                WebAppBridge(blobSaveManager), BRIDGE_NAME,
             )
         } else {
             webView.removeJavascriptInterface(BRIDGE_NAME)
@@ -779,8 +705,7 @@ class MainActivity : AppCompatActivity() {
         // 建立时在场，才能保证 document-start 的注入层第一次 post() 就找得到它。
         // 只靠 onPageStarted 对齐时，冷启动首份文档会整段丢失（2026-11-05 真机实证）。
         setBridgeAttached(RemoteUrl.isAllowed(Uri.parse(url)))
-        ShellRuntime.ensureServiceRunning(this)
-        webView.loadUrl(DesktopVersion.withAppVersion(url))
+        webView.loadUrl(url)
     }
 
     private fun reloadPage() {
@@ -801,19 +726,17 @@ class MainActivity : AppCompatActivity() {
         if (onRemotePage) {
             webView.reload()
         } else {
-            webView.loadUrl(DesktopVersion.withAppVersion(url))
+            webView.loadUrl(url)
         }
     }
 
     private fun showSetup() {
-        ShellRuntime.dismissHandoffCover("显示接入页")
         webView.visibility = View.GONE
         binding.errorPanel.visibility = View.GONE
         binding.setupPanel.visibility = View.VISIBLE
     }
 
     private fun showError(message: String) {
-        ShellRuntime.dismissHandoffCover("加载失败，显示原生错误页")
         webView.visibility = View.GONE
         binding.setupPanel.visibility = View.GONE
         binding.errorPanel.visibility = View.VISIBLE
@@ -904,13 +827,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyStatusBarSurface() {
-        val surfaceState = if (handoffCoverVisible) PageBarState.BOOT else pageBarState
+        val surfaceState = pageBarState
         // D8：颜色与图标必须用**同一个**解析结果。登录页 `pageTheme` 恒 null，
         // 旧代码颜色按系统夜景、图标按「页面说浅色」⇒ 深色下深图标压在 #171717 上。
         // 与鸿蒙同一条规则：运行时零取色，状态名/主题 → 固定色表。
         val dark = PageBarColor.darkFor(surfaceState, pageTheme, isSystemDark())
         val color = PageBarColor.resolve(surfaceState, dark)
-        binding.handoffCover.setBackgroundColor(PageBarColor.resolve(PageBarState.BOOT, dark))
         // The strip is the root's own background: the root is padded down by the
         // status bar inset, so this colour shows exactly in that strip and
         // nowhere else (the WebView covers everything below it).
@@ -960,25 +882,13 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent(this, SettingsActivity::class.java))
     }
 
-    override fun onRestart() {
-        // stopped 热返回的最早公开入口；先停原生连接，再让已有网页开始恢复。
-        foregroundArrivalEpoch = ShellRuntime.prepareForegroundArrival("MainActivity.onRestart")
-        super.onRestart()
-    }
-
     override fun onResume() {
-        // API 26–28 以及仅 paused 的返回路径；重复信号由交接状态去重。
-        foregroundArrivalEpoch = ShellRuntime.prepareForegroundArrival("MainActivity.onResume")
         super.onResume()
-        // Ask the injected layer for fresh counters: if we just came back from a
-        // long background stint, this is what resolves the survival verdict.
-        ShellRuntime.requestLivenessReport()
         // The page's theme can have changed while the app was away, and a system
         // dark-mode switch does not mutate its DOM — so ask for a fresh report
-        // instead of waiting for the observer.
-        ShellRuntime.evaluateJs(
-            "window.__zcodeShellReportPageState && window.__zcodeShellReportPageState();"
-        )
+        // instead of waiting for the observer. `pagestate` 是注入层诊断指令之一，
+        // 排队/重放统一由 ShellRuntime.dispatchJsDiag 负责。
+        ShellRuntime.dispatchJsDiag("pagestate")
     }
 
     override fun onPause() {
@@ -1020,7 +930,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        foregroundArrivalEpoch?.let { ShellRuntime.cancelForegroundArrival(it) }
         blobSaveManager?.onDestroy(isFinishing)
         // A callback that outlives the WebView would leak it, and the page would
         // sit waiting on that input forever.
@@ -1030,31 +939,10 @@ class MainActivity : AppCompatActivity() {
         ShellRuntime.setJsEvaluator(null)
         ShellRuntime.setPageReloader(null)
         ShellRuntime.setPageStateListener(null)
-        ShellRuntime.setHandoffCoverListener(null)
-        ShellRuntime.setHandoffPresentationListener(null)
         super.onDestroy()
     }
 
-    /**
-     * §5.6: the permission is requested when the user first lands on the control
-     * page, not when a task happens to finish — at that moment the user is in
-     * another app and the dialog is just noise.
-     */
-    private fun maybeRequestNotificationPermission() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (prefs.notificationPermissionRequested) return
-        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted) return
-        prefs.notificationPermissionRequested = true
-        try {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } catch (e: Exception) {
-            Diagnostics.log("warn", "申请通知权限失败: ${e.message}")
-        }
-    }
-
-    // ------------------------------------------------------- notification tap
+    // --------------------------------------------------------------- intents
 
     /**
      * Acts on the intent the Activity was started (or re-started) with.
@@ -1097,124 +985,7 @@ class MainActivity : AppCompatActivity() {
             showSetup()
             return true
         }
-        if (intent?.action != ACTION_LOCATE_TASK) return false
-        val sessionId = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
-        val title = intent.getStringExtra(EXTRA_TASK_TITLE).orEmpty()
-        val workspaceKey = intent.getStringExtra(EXTRA_WORKSPACE_KEY).orEmpty()
-        if (title.isEmpty() && sessionId.isEmpty()) return false
-        pendingLocate = sessionId to title
-        locateAttempts = 0
-        Diagnostics.info("通知点击: 尝试定位任务")
-        // 走"预设 + 重载"那条路时，页面会**自己**打开目标任务（那是页面实现的"重载后回到上次任务"）；
-        // 此时再把页内 DOM 定位器当作首选会打出"页面可能已改版"的**假警报**。所以只把它降级成兜底：
-        // 延迟更久再跑，且它的放弃文案会说明"已走预设那条路"。
-        val presetPath = maybeReloadForKickedPage(workspaceKey, sessionId)
-        if (presetPath) {
-            mainHandler.postDelayed({ tryLocate(presetUsed = true) }, PRESET_LOCATE_FALLBACK_MS)
-        } else {
-            tryLocate()
-        }
         return false
-    }
-
-    /**
-     * Runs the injected locator once the page is ready.
-     *
-     * The retry loop exists because a notification tap can cold-start the app,
-     * and the document-start script only reports readiness after the page has
-     * booted. Failure is silent by design — the user still gets the page.
-     */
-    private fun tryLocate(presetUsed: Boolean = false) {
-        val target = pendingLocate ?: return
-        if (presetUsed) presetLocatePending = false
-        if (!ShellRuntime.isInjectedReady()) {
-            if (locateAttempts >= MAX_LOCATE_ATTEMPTS) {
-                Diagnostics.log("info", "放弃定位（注入脚本未就绪），仅打开应用")
-                pendingLocate = null
-                return
-            }
-            locateAttempts += 1
-            mainHandler.postDelayed({ tryLocate() }, LOCATE_RETRY_MS)
-            return
-        }
-        pendingLocate = null
-        val script = buildString {
-            append("window.__zcodeShellLocateTask && window.__zcodeShellLocateTask(")
-            append(org.json.JSONObject.quote(target.first))
-            append(',')
-            append(org.json.JSONObject.quote(target.second))
-            append(',')
-            // 告诉注入层"这次是否已走预设+重载那条路"——它据此调整放弃时的文案，
-            // 避免在页面**已经自己打开目标任务**的情况下打出"页面可能已改版"的假警报。
-            append(if (presetUsed) "true" else "false")
-            append(");")
-        }
-        try {
-            webView.evaluateJavascript(script, null)
-        } catch (e: Exception) {
-            Diagnostics.log("warn", "执行定位脚本失败: ${e.message}")
-        }
-    }
-
-    /**
-     * 点通知卡片时，若页面**很可能已被原生承载顶掉**（KICKED 终态），先把它重载一次。
-     *
-     * **为什么不靠定位点 DOM**：页面的 KICKED 是**终态**（"已被其他设备接管"，自己不回来），
-     * 那种页面上根本没有任务列表，`__zcodeShellLocateTask` 必然在 3 秒后静默放弃；
-     * 而原生那 24 秒重试只等"注入就绪位"，KICKED 页面**早就就绪**（文档加载完了，只是内容是终态页）
-     * ⟹ **两道超时全都用不上**，这就是"点卡片进不去"的直接原因。
-     *
-     * **为什么重载就够了**：页面**自己实现了"重载后回到上次任务"**——
-     * `zcode-v4-last-session:v1:<workspaceKey>` 值为纯 sessionId，页面在每个 renderer 首次挂载时
-     * 会把它读出来并 `selectSession(...)`（详见注入层 `__zcodeShellPresetTask` 的注释与真机取证）。
-     * 所以顺序必须是：**先把目标任务预设进那个槽位 → 再把承载交还 → 最后重载**。
-     *
-     * ⚠️ **交还那一步不能省**：单控制端互斥，承载不先停掉的话，页面重载后自己也会被再顶一次
-     * （父代理 2026-09-18 用 CDP 实测到：重载后页面确实订阅了会话、随即又被 KICKED 回终态）。
-     *
-     * **判据取保守**：只有"承载在跑 或 本次后台承载跑过"才重载——否则页面本来是好的，
-     * 白闪一次没有意义。**宁可不重载。**
-     */
-    /**
-     * "预设 + 重载"那条路正在进行中（从发出重载到延迟兜底定位跑完为止）。
-     *
-     * 为什么需要它：`onPageFinished` 里**还有一次** `tryLocate()`（`onPageFinished` 是页面每次加载完成
-     * 都会回调的）。重载会触发它，于是它抢在"页面自己打开目标任务"之前去点 DOM、找不到、打出
-     * `未能在页面上定位任务(页面可能已改版)` 的**假警报**——父代理 2026-09-18 真机上被它误导过一次。
-     * 有这一位，那条回调在预设期间就让路给延迟兜底那次调用。
-     */
-    private var presetLocatePending = false
-
-    private fun maybeReloadForKickedPage(workspaceKey: String, sessionId: String): Boolean {
-        if (!ShellRuntime.carrierMayHaveKickedPage()) {
-            Diagnostics.info("定位：页面未处于可疑态，直接定位（不重载）")
-            return false
-        }
-        val script = buildString {
-            append("window.__zcodeShellPresetTask && window.__zcodeShellPresetTask(")
-            append(org.json.JSONObject.quote(workspaceKey))
-            append(',')
-            append(org.json.JSONObject.quote(sessionId))
-            append(");")
-        }
-        ShellRuntime.evaluateJs(script)
-        // 先交还承载：否则页面重载后自己也配不上（单控制端互斥，它会被再顶一次）。
-        ShellRuntime.handBackCarrierForLocate()
-        // 让定位重试去等**新**文档：复位注入就绪位（与页面加载回调走同一条路）。
-        // 不复位的话，`tryLocate` 会立刻对着**旧**文档跑完那 10 次、3 秒后放弃，而新文档还没开始加载。
-        ShellRuntime.onPageStarted()
-        locateAttempts = 0
-        presetLocatePending = true
-        ShellRuntime.expectPageReload()
-        mainHandler.postDelayed({
-            try {
-                webView.reload()
-                Diagnostics.info("定位：页面疑似被顶掉，已重载（带任务预设，等新文档就绪后再定位）")
-            } catch (e: Exception) {
-                Diagnostics.log("warn", "定位重载失败: ${e.message}")
-            }
-        }, 300L)
-        return true
     }
 
     // --------------------------------------------------------------- diag adb
@@ -1222,40 +993,36 @@ class MainActivity : AppCompatActivity() {
     /**
      * 前台诊断入口（adb `am start … -a com.zcode.remote.action.DIAG --es diag_cmd <cmd>`）。
      *
-     * 这条通道**独占**被动旁观开关（下面的 `passive_off` / `passive_on`）——原生侧的
-     * runNativeDiag 和注入层的 `__zcodeShellDiag` 都没有它；后台通道见 [DiagReceiver]，
-     * 两者都必须在（后者不把应用拉回前台，是唯一能测后台现场的入口）。
-     *
-     * 排队与重放则统一交给 [ShellRuntime.dispatchJsDiag]：注入层要等页面 boot 完才就绪，
-     * 这份「就绪后再发、最多 40 次 × 600ms」的重试原来在这里与后台通道各有一份，
-     * 现在共用一处以免口径漂移。
+     * 只把指令交给 [ShellRuntime.dispatchJsDiag]（注入层 `__zcodeShellDiag`，只支持
+     * `pagestate` 与 `scrollbar` 两个指令）：排队与重放统一在那里——注入层要等页面 boot
+     * 完才就绪，这份「就绪后再发、最多 40 次 × 600ms」的重试只有一处。
      */
     private fun runDiagCommand(cmd: String) {
         if (cmd.isEmpty()) return
         Diagnostics.log("info", "诊断指令: $cmd")
-        // 原生侧命令（原生承载实验、手动轻推 nudge_now/nudge_close）统一走
-        // ShellRuntime.runNativeDiag：与 DiagReceiver（adb broadcast → 后台可用）
-        // 共用同一份实现，避免两处漂移。
-        if (ShellRuntime.runNativeDiag(cmd)) return
+        // 原生侧只剩 WebView 远程调试这一组（DiagReceiver 随原生核心删除后，
+        // 这是它唯一的入口）；其余全部交给注入层。
         when (cmd) {
-            // 被动旁观总开关（二分用）：关掉后注入层只剩"零侵入三件事"——滚动条归零 CSS、
-            // 状态页面上报、页面日志汇；不再 hook WebSocket、不逐帧观测、不发心跳探针。
-            // 两条都会重载页面，好让配置立刻生效。
-            "passive_off", "passive_on" -> {
-                val on = cmd == "passive_on"
-                prefs.passiveObserve = on
-                Diagnostics.log(
-                    "warn",
-                    "诊断：被动旁观已${if (on) "开启" else "关闭"}——" +
-                        if (on) {
-                            // 说清"+ 探针"的边界：只读壳下前台一帧都不发（页面自己的 10s
-                            // 心跳在前台是准的），只有退到后台才由原生泵补帧。
-                            "注入层恢复只读观测（逐帧读、绝不写：不关 socket、不重载；心跳探针仅后台发）"
-                        } else {
-                            "注入层只保留滚动条 + 状态页面上报 + 页面日志汇，重载页面中"
-                        },
-                )
-                webView.reload()
+            "wvdebug_on" -> {
+                try {
+                    prefs.webViewDebugging = true
+                    WebView.setWebContentsDebuggingEnabled(true)
+                    Diagnostics.log(
+                        "warn",
+                        "WebView 远程调试已开启（CDP）——adb forward 后可用 tools/cdp.mjs 驱动页面",
+                    )
+                } catch (e: Exception) {
+                    Diagnostics.log("warn", "开启 WebView 远程调试失败: ${e.message}")
+                }
+                return
+            }
+            "wvdebug_off" -> {
+                try {
+                    prefs.webViewDebugging = false
+                    Diagnostics.log("warn", "WebView 远程调试开关已关闭（重启应用后生效）")
+                } catch (e: Exception) {
+                    Diagnostics.log("warn", "关闭 WebView 远程调试失败: ${e.message}")
+                }
                 return
             }
         }
@@ -1394,7 +1161,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        const val ACTION_LOCATE_TASK = "com.zcode.remote.action.LOCATE_TASK"
         const val ACTION_RELOAD = "com.zcode.remote.action.RELOAD"
 
         /** 离开远程页（登录/外域导航）时焚掉注入层的 pin 标记（审查注入层 P2-3）。 */
@@ -1406,13 +1172,9 @@ class MainActivity : AppCompatActivity() {
         /** Launcher long-press shortcut: open the settings screen. */
         const val ACTION_OPEN_SETTINGS = "com.zcode.remote.action.OPEN_SETTINGS"
 
-        /** adb 驱动的诊断测试点：KICK 实验 / 手动轻推 / 体征快照（--es diag_cmd）。 */
+        /** adb 驱动的诊断测试点（--es diag_cmd）。 */
         const val ACTION_DIAG = "com.zcode.remote.action.DIAG"
         const val EXTRA_DIAG_CMD = "diag_cmd"
-        const val EXTRA_SESSION_ID = "session_id"
-        const val EXTRA_TASK_TITLE = "task_title"
-        /** 工作区键（= 工作区路径，与 `TaskStore.Workspace.key` 同源）。2026-09-18 起随通知卡片一起下发。 */
-        const val EXTRA_WORKSPACE_KEY = "workspace_key"
 
         private const val BRIDGE_NAME = "ZCodeShell"
         private const val ALLOWED_ROOT = "z.ai"
@@ -1422,14 +1184,6 @@ class MainActivity : AppCompatActivity() {
          * `screenWidthDp` 近似——两者在 1x 设备上等价，高 dpr 设备上会略有偏差。
          */
         private const val AUTH_NARROW_MAX_DP = 512
-        private const val LOCATE_RETRY_MS = 600L
-        /**
-         * 走了"预设 + 重载"那条路时，页内 DOM 定位器**降级为兜底**，等这么久再跑：
-         * 页面要先加载、再由它自己的"重载后回到上次任务"打开目标任务，通常 2–4 秒。
-         * 等够了再跑，日志里才不会出现"没找到任务"的假警报。
-         */
-        private const val PRESET_LOCATE_FALLBACK_MS = 9000L
-        private const val MAX_LOCATE_ATTEMPTS = 40
 
         /** Console capture budget for one page load (see onConsoleMessage). */
         private const val MAX_CONSOLE_LINES = 200

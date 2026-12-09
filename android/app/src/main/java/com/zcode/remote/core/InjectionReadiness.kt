@@ -5,9 +5,8 @@ package com.zcode.remote.core
  *
  * 含义：**当前这次页面加载**里，注入层已经通过 `ready` 桥消息报到（`inject.js` 装好
  * 顶层 `__zcodeShell*` 之后才发）。读它的人都在问同一句话："现在能不能往页面里派 JS？"
- * ——守门的有两处：`MainActivity` 的定位重试（`tryLocate`）与
- * [ShellRuntime.dispatchJsDiag] 的重试队列（诊断指令**唯一**的队列，两条 adb 通道共用）；
- * 另有设置页的"已就绪/未就绪"只是**显示**，不据此放行。
+ * ——守门的是 [ShellRuntime.dispatchJsDiag] 的重试队列（诊断指令**唯一**的队列，adb
+ * 前台通道也委派给它）；另有设置页的"已就绪/未就绪"只是**显示**，不据此放行。
  *
  * ⚠️ **它的清除点在页面加载回调里**：`MainActivity` 的
  * `WebViewClient.onPageStarted` → `ShellRuntime.onPageStarted()` → [reset]。
@@ -21,7 +20,7 @@ package com.zcode.remote.core
  *
  * 用 class 而不是 object：单测每个用例拿一个干净实例（object 的静态状态会在同一 JVM 的
  * 用例之间串味，逼出顺序依赖）；而"进程内唯一"这件事没变——持有它的 [ShellRuntime]
- * 本身就是单例，全进程恰好一个实例（与 `ShellRuntime.store` 同一模式）。
+ * 本身就是单例，全进程恰好一个实例。
  */
 class InjectionReadiness {
 
