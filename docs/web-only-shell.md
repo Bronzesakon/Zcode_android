@@ -83,7 +83,11 @@ versiongate    {blocked}
 1. **不再学习 `desktopAppVersion`**。原实现从页面的 `bootstrap-response` 入站帧里读它，
    需要逐帧观测 WebSocket——正是本次删除的对象。后果：桌面端升级版本后，页面会做一次
    `location.replace()` 整页换 URL；壳靠闸门①把 `history.state` 重钉回对话页，闸门③探测
-   阻断 modal。极端情况下需要重新扫码取新链接。
+   阻断 modal。
+   **补偿**：页面换出来的新 URL 会由 `MainActivity.maybePersistVersionedUrl` 回写进
+   `Prefs.remoteUrl`（只接受"仅 `app_version` 不同"的替换，形状判定在
+   `core/VersionedUrl.kt`，有 8 条 JVM 单测）。因此整页导航只发生一次，之后每次启动
+   直接带正确版本号，不必重新扫码。
 2. **没有后台能力**。退后台后网页是否继续工作完全由网页自身与系统决定；壳不再保活、
    不再发通知、不再展示流体云。
 3. **诊断指令大幅缩减**，只保留 `pagestate` 与 `scrollbar` 两个页面侧指令。

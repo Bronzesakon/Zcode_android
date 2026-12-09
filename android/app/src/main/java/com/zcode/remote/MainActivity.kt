@@ -45,6 +45,7 @@ import com.zcode.remote.core.PageTheme
 import com.zcode.remote.core.Prefs
 import com.zcode.remote.core.RemoteUrl
 import com.zcode.remote.core.UploadMime
+import com.zcode.remote.core.VersionedUrl
 import com.zcode.remote.core.enableThemeEdgeToEdge
 import com.zcode.remote.core.padForStatusBarAndIme
 import com.zcode.remote.databinding.ActivityMainBinding
@@ -341,6 +342,8 @@ class MainActivity : AppCompatActivity() {
                 // 兜底：服务端重定向未必经过 shouldOverrideUrlLoading，
                 // 这里按落地的文档再对齐一次桥的挂载状态。
                 setBridgeAttached(RemoteUrl.isAllowed(Uri.parse(url)))
+                // 闸门②的替代：页面自己把 app_version 换对之后，把那条 URL 记下来。
+                maybePersistVersionedUrl(url)
                 // D5：登录/授权面没有注入层 ⇒ 状态名与色值只能在这里按 URL 先给，
                 // 否则整条登录链路都停在 boot 色上（`pageTheme` 恒 null，深色下还会
                 // 因 D8 那个 bug 变成"深图标压深底"）。页面回推（远程页）时照常纠正。
@@ -692,6 +695,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------- url
+
+    /**
+     * 把页面自己换过的 URL 记下来（闸门②的替代，2026-12-09）。
+     *
+     * 页面在 bootstrap 里发现 URL 的 `app_version` 与桌面版本不一致时，会
+     * `location.replace()` 成带正确值的 URL（4.2.0 仍在，见
+     * docs/android/web-4.2.0-shell-compat-audit.md）。壳不学习版本（那需要逐帧观测
+     * WebSocket），于是每次启动都会再撞一次闸门、闪一次整页导航——除非记住页面换出来
+     * 的那条 URL。这里在**原生侧**记：只读导航回调，不碰任何帧。
+     *
+     * 只接受"仅 app_version 不同"的替换：scheme/host/path 与其余参数必须逐字相同，
+     * 且新 URL 仍须过 [RemoteUrl.isAllowed]。登录回调（`state` / `code`）、换工作区、
+     * 页面内跳转都会改动别的参数，因此天然被挡住，不会把凭据或另一条链接写进 Prefs。
+     */
+    private fun maybePersistVersionedUrl(raw: String) {
+        val stored = prefs.remoteUrl ?: return
+        if (raw == stored) return
+        // 形状判定在纯逻辑里（core/VersionedUrl，有 JVM 单测）：只接受"仅 app_version
+        // 不同"的替换。这里再套一次白名单，保证写进 Prefs 的一定还是 z.ai 远控链接。
+        val candidate = VersionedUrl.replacedAppVersionOnly(stored, raw) ?: return
+        val uri = try {
+            Uri.parse(candidate)
+        } catch (e: Exception) {
+            return
+        }
+        if (!RemoteUrl.isAllowed(uri)) return
+        prefs.remoteUrl = candidate
+        Diagnostics.info(
+            "版本闸门换 URL：已回写 app_version=${uri.getQueryParameter("app_version")}（下次启动不再触发）",
+        )
+    }
 
     private fun applyUrl(url: String) {
         prefs.remoteUrl = url
