@@ -88,6 +88,24 @@ versiongate    {blocked}
    不再发通知、不再展示流体云。
 3. **诊断指令大幅缩减**，只保留 `pagestate` 与 `scrollbar` 两个页面侧指令。
 
+## 对最新网页（4.2.0）的兼容状态
+
+审计报告：`docs/android/web-4.2.0-shell-compat-audit.md`（快照 `Reference_web/4.2.0/`，本机保存）。
+
+结论：**无必须改项**。注入依赖的锚点全部仍在——`[data-v4-timeline-scroll]`、
+`--color-border`、`[data-mobile-page="chat"]`、`window.zcode?.log`、`<a download href="blob:">`、
+版本闸门（`desktopAppVersion` + `remote-version-title` modal）；入口无 CSP、无 Service Worker。
+
+随版本调整的三处：
+
+1. **滚动条规格源变了**：4.2.0 删掉 `::-webkit-scrollbar{width:14px}` 与 3px 药丸，改用
+   `scrollbar-width:thin + scrollbar-color:var(--color-border)`。注入层读不到页面规格时沿用兜底
+   14/3/32 并打一行日志（功能不受影响：归零 CSS 仍生效，滑块颜色仍读 `--color-border`）。
+2. **登录回调落在远控入口本身**：`/remote/v4?state=…&code|authCode|error=…` 现在也被判为
+   授权页，刷新按钮不注入（旧版 `/web-remote` 判据保留，兼容旧部署）。
+3. **路由钉的守卫放宽**：4.0.0 起返回按钮不再走 `history.back()`，`history.length > 1` 的前提
+   消失，现改为有 `history` 就钉——否则闸门 `replace()` 后（length===1）会白丢一次会话恢复。
+
 ## CI
 
 `on.push.branches: [main, native-core]`：

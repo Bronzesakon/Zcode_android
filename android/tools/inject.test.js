@@ -688,6 +688,8 @@ test('刷新按钮：登录/授权页不注入（锚点存在时也只有这一�
         'https://bigmodel.cn/login',
         'https://chat.z.ai/auth/oauth/authorize',
         'https://zcode.z.ai/web-remote/callback?code=redacted',
+        // 4.0.0 起 OAuth 回调落在远控入口本身（4.2.0 取证：pathname=/remote/v4 + state/code）。
+        'https://zcode.z.ai/remote/v4?state=abc&code=redacted',
     ];
     for (const href of surfaces) {
         const page = setupPage({pageState: true, media: {[NARROW_QUERY]: true}, href});
@@ -699,6 +701,41 @@ test('刷新按钮：登录/授权页不注入（锚点存在时也只有这一�
         } finally {
             page.teardown();
         }
+    }
+});
+
+// ---------------------------------------------------------------------------
+// 版本闸门后的路由钉
+// ---------------------------------------------------------------------------
+
+test('闸门 replace 后的重钉：history.length === 1 也要钉，且标记用完即焚', () => {
+    const store = new Map([['zcodeShellPinChat', '1']]);
+    const sessionStorage = {
+        getItem: (key) => (store.has(key) ? store.get(key) : null),
+        setItem: (key, value) => store.set(key, String(value)),
+    };
+    const history = {
+        length: 1,
+        state: null,
+        replaceState(state) {
+            this.state = state;
+        },
+    };
+    const page = setupPage({
+        pageState: true,
+        media: {},
+        href: 'https://zcode.z.ai/remote/v4?app_version=4.2.0',
+        history,
+        sessionStorage
+    });
+    try {
+        // 4.0.0 起返回按钮不再走 history.back()（改成 v('home') + replaceState），
+        // 所以 length===1 时钉 state 不会废掉返回；旧守卫会让这次恢复白丢。
+        assert.ok(history.state, 'history.state 应被钉上');
+        assert.strictEqual(history.state.zcodeMobilePage, 'chat', '钉的是对话路由');
+        assert.strictEqual(store.get('zcodeShellPinChat'), '', '标记用完即焚');
+    } finally {
+        page.teardown();
     }
 });
 

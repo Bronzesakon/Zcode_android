@@ -243,20 +243,22 @@
     }
 
     /**
-     * 能不能钉：**必须有一条可返回的历史条目**。
+     * 能不能钉：只要页面有 history 对象就钉。
      *
-     * 真机实测（2026-11-05，PLC110 / 3.17.2）：对话页左上角返回按钮的 onClick 是
-     * `if (L8(history.state)) { history.back(); return } v('home')` —— `L8` 认的
-     * 就是 `zcodeMobilePage === 'chat'`。冷启动时 WebView 的历史栈只有 1 条
-     * （`history.length === 1`），我们若把 state 钉成 chat，按钮就会走
-     * `history.back()` 而**无处可回**：点击毫无反应，用户被钉死在对话页。
+     * 历史（3.17.2，2026-11-05 真机）：对话页左上角返回按钮是
+     * `if (L8(history.state)) { history.back(); return } v('home')`，`L8` 认的正是
+     * `zcodeMobilePage === 'chat'`。冷启动时历史栈只有 1 条，钉了 state 会让按钮走
+     * `history.back()` 而**无处可回**——于是这里曾加过 `history.length > 1` 守卫。
      *
-     * 所以只在"栈里确实有上一条"时钉：重载/闸门 replace 都保留 history.length，
-     * 恢复能力不受影响；冷启动（length=1）不钉，落回页面自己的首页。
+     * **4.0.0 起该分支已删除**（`history.back()` 在主包命中 0；返回改成
+     * `v('home')` + `replaceState`，2026-12-09 对 4.2.0 快照取证，见
+     * docs/android/web-4.2.0-shell-compat-audit.md）。守卫因此失去前提，反而在
+     * `length === 1` 时（闸门 `location.replace()` 之后正是这种情形）丢掉一次本可恢复的
+     * 会话。现在恒为真：钉 state 只影响页面显示哪个视图，不再影响返回按钮。
      */
     function canPinChatRoute() {
         try {
-            return !!(G.history && typeof G.history.length === 'number' && G.history.length > 1);
+            return !!(G.history && typeof G.history.length === 'number');
         } catch (e) {
             return false;
         }
@@ -274,9 +276,8 @@
                 pinChatRoute();
                 diag('info', '版本闸门导航后重钉聊天路由（history.state 已被 replace 清空，标记已消费）');
             } else {
-                // 没有可返回的条目：钉了就等于把返回按钮废掉（见 canPinChatRoute）。
-                // 标记也必须焚掉，否则下一次导航（如版本闸门）会把它重钉回来。
-                diag('info', '无历史条目可返回，放弃重钉聊天路由（避免返回按钮失效）');
+                // 拿不到 history：不钉，交给页面自己的默认路由。
+                diag('info', '无 history 对象，放弃重钉聊天路由');
             }
             storeSet(PIN_CHAT_KEY, '');
         } catch (e) {
@@ -679,6 +680,14 @@
             }
             return;
         }
+        // 置位点：**必须**有人在对话页时把标记打上，否则闸门①的重钉永远不成立。
+        // 曾经这行在「原生告知离开时在对话 + 启动前钉路由」那一支里，该支随原生核心
+        // 删除后，标记变成只清不置的死状态（2026-12-09 审计发现）。现在改由**页面自己的
+        // 事实**置位：DOM 上出现对话视图就打标记，离开就清（见上）。语义仍"用完即焚"：
+        // 闸门 replace 后的新文档重钉一次即清，之后若用户仍在对话页，下一拍会重新打上。
+        if (!pinnedBefore()) {
+            storeSet(PIN_CHAT_KEY, '1');
+        }
         diag('debug', '进入对话视图（DOM 信标）');
     }
 
@@ -885,6 +894,7 @@
             min: BAR_FALLBACK.min,
         };
         barSpec = spec;
+        var foundRule = false;
         try {
             var sheets = document.styleSheets || [];
             for (var i = 0; i < sheets.length; i++) {
@@ -903,6 +913,7 @@
                     if (!sel || sel.indexOf('::-webkit-scrollbar') < 0) {
                         continue;
                     }
+                    foundRule = true;
                     var css = rule.style;
                     if (!css) {
                         continue;
@@ -929,6 +940,14 @@
             }
         } catch (e) {
             // 用兜底值；形状仍是页面那条的形状
+        }
+        if (!foundRule) {
+            // 4.2.0 起页面改用 `*{scrollbar-width:thin;scrollbar-color:var(--color-border)
+            // transparent}`，`::-webkit-scrollbar{width:14px}` 及其 3px 药丸已删除，
+            // 于是这里只能吃兜底规格（14 / 3 / 32）。功能不受影响（归零 CSS 仍然全胜、
+            // 滑块颜色照样读 --color-border），但与页面"thin"的观感不再逐像素对齐。
+            // 保留一行日志，免得日后又靠肉眼争论"滑块是不是变粗了"。
+            diag('info', '滚动条规格：页面已无 ::-webkit-scrollbar 规则，沿用兜底 14/3/32');
         }
         return spec;
     }
@@ -1200,9 +1219,26 @@
                 return path.indexOf('/auth') === 0;
             }
             if (hostMatches(host, 'zcode.z.ai')) {
-                return path.indexOf('/web-remote') === 0 ||
+                if (path.indexOf('/web-remote') === 0 ||
                     path.indexOf('/share') === 0 ||
-                    path.indexOf('/cn/share') === 0;
+                    path.indexOf('/cn/share') === 0) {
+                    return true;
+                }
+                // OAuth 回调页（4.0.0 起回调落在远控入口本身，旧版是 /web-remote）：
+                // `/remote/v4?state=…&code|authCode|error=…`。回调落地那一刻页面还没渲染
+                // 对话头部，以前靠"找不到菜单锚点"偶然不注入；按参数明确判掉才是不变量
+                // （2026-12-09 对 4.2.0 取证，见 docs/android/web-4.2.0-shell-compat-audit.md）。
+                if (path.replace(/\/+$/, '') === '/remote/v4') {
+                    var params = url.searchParams;
+                    var hasState = !!(params && params.get('state'));
+                    var hasResult = !!(params && (
+                        params.get('code') || params.get('authCode') || params.get('error')
+                    ));
+                    if (hasState && hasResult) {
+                        return true;
+                    }
+                }
+                return false;
             }
             return false;
         } catch (e) {
